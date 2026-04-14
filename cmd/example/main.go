@@ -2,8 +2,9 @@ package main
 
 import (
 	"context"
-	sm "github.com/smallAndUgly/go-statemachine"
 	"log"
+
+	sm "github.com/smallAndUgly/go-statemachine"
 )
 
 type OrderMeta struct {
@@ -38,7 +39,7 @@ func main() {
 			log.Println("进入 fulfillment 阶段")
 			return nil
 		})
-		g.Self(sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+		g.Self("audit", sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
 			log.Println("审计记录")
 			return nil
 		}))

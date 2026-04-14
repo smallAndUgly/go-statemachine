@@ -104,7 +104,7 @@ func (m *Machine[T]) BuildContext(ctx context.Context) Context[T] {
 }
 
 // TransitTo drives the machine to transit to the target node.
-func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, selfActions ...int) error {
+func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, selfActions ...string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -134,27 +134,27 @@ func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, selfActions .
 
 	node := m.graph.node(m.current)
 
-	var transAction *ActionDef[T]
-	for i := range node.Actions {
-		if node.Actions[i].Kind == Transition && node.Actions[i].Target == target {
-			transAction = &node.Actions[i]
+	// Find transition
+	var trans *TransitionDef[T]
+	for i := range node.Transitions {
+		if node.Transitions[i].Target == target {
+			trans = &node.Transitions[i]
 			break
 		}
 	}
-	if transAction == nil {
+	if trans == nil {
 		return ErrNoTransition
 	}
 
 	smCtx := m.BuildContext(ctx)
 
-	for _, idx := range selfActions {
-		if idx < 0 || idx >= len(node.Actions) {
-			return ErrInvalidActionIndex
+	// Execute named self-actions
+	for _, name := range selfActions {
+		handler, ok := node.SelfActions[name]
+		if !ok {
+			return fmt.Errorf("%w: %s", ErrSelfActionNotFound, name)
 		}
-		if node.Actions[idx].Kind != SelfAction {
-			return ErrNotSelfAction
-		}
-		if err := node.Actions[idx].Handler.Execute(smCtx); err != nil {
+		if err := handler.Execute(smCtx); err != nil {
 			return err
 		}
 	}
@@ -165,8 +165,11 @@ func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, selfActions .
 		}
 	}
 
-	if err := transAction.Handler.Execute(smCtx); err != nil {
-		return err
+	// Handler is optional: nil means event mode
+	if trans.Handler != nil {
+		if err := trans.Handler.Execute(smCtx); err != nil {
+			return err
+		}
 	}
 
 	// ━━━ Commit point ━━━
@@ -202,8 +205,8 @@ func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, selfActions .
 	return postErr
 }
 
-// RunSelf executes the SelfAction at the given index on the current node.
-func (m *Machine[T]) RunSelf(ctx context.Context, actionIndex int) error {
+// RunSelf executes the named self-action on the current node.
+func (m *Machine[T]) RunSelf(ctx context.Context, name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -212,15 +215,13 @@ func (m *Machine[T]) RunSelf(ctx context.Context, actionIndex int) error {
 	}
 
 	node := m.graph.node(m.current)
-	if actionIndex < 0 || actionIndex >= len(node.Actions) {
-		return ErrInvalidActionIndex
-	}
-	if node.Actions[actionIndex].Kind != SelfAction {
-		return ErrNotSelfAction
+	handler, ok := node.SelfActions[name]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrSelfActionNotFound, name)
 	}
 
 	smCtx := m.BuildContext(ctx)
-	return node.Actions[actionIndex].Handler.Execute(smCtx)
+	return handler.Execute(smCtx)
 }
 
 // Cancel cancels the machine instance.

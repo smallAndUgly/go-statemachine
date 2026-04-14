@@ -4,10 +4,11 @@ import "fmt"
 
 // NodeBuilder configures a single node inside a Builder or GroupBuilder closure.
 type NodeBuilder[T any] struct {
-	id      NodeID
-	onEnter []Hook[T]
-	onExit  []Hook[T]
-	actions []ActionDef[T]
+	id          NodeID
+	onEnter     []Hook[T]
+	onExit      []Hook[T]
+	transitions []TransitionDef[T]
+	selfActions map[string]ActionHandler[T]
 }
 
 func (nb *NodeBuilder[T]) OnEnter(hook Hook[T]) {
@@ -18,19 +19,19 @@ func (nb *NodeBuilder[T]) OnExit(hook Hook[T]) {
 	nb.onExit = append(nb.onExit, hook)
 }
 
-func (nb *NodeBuilder[T]) Transition(target NodeID, handler ActionHandler[T]) {
-	nb.actions = append(nb.actions, ActionDef[T]{
-		Kind:    Transition,
-		Target:  target,
-		Handler: handler,
-	})
+func (nb *NodeBuilder[T]) Transition(target NodeID, handler ...ActionHandler[T]) {
+	td := TransitionDef[T]{Target: target}
+	if len(handler) > 0 {
+		td.Handler = handler[0]
+	}
+	nb.transitions = append(nb.transitions, td)
 }
 
-func (nb *NodeBuilder[T]) Self(handler ActionHandler[T]) {
-	nb.actions = append(nb.actions, ActionDef[T]{
-		Kind:    SelfAction,
-		Handler: handler,
-	})
+func (nb *NodeBuilder[T]) Self(name string, handler ActionHandler[T]) {
+	if nb.selfActions == nil {
+		nb.selfActions = make(map[string]ActionHandler[T])
+	}
+	nb.selfActions[name] = handler
 }
 
 // GroupBuilder configures a node group inside a Builder closure.
@@ -38,7 +39,7 @@ type GroupBuilder[T any] struct {
 	name        string
 	onEnter     Hook[T]
 	onExit      Hook[T]
-	selfActions []ActionHandler[T]
+	selfActions map[string]ActionHandler[T]
 	nodes       []*NodeBuilder[T]
 }
 
@@ -50,8 +51,11 @@ func (gb *GroupBuilder[T]) OnExit(hook Hook[T]) {
 	gb.onExit = hook
 }
 
-func (gb *GroupBuilder[T]) Self(handler ActionHandler[T]) {
-	gb.selfActions = append(gb.selfActions, handler)
+func (gb *GroupBuilder[T]) Self(name string, handler ActionHandler[T]) {
+	if gb.selfActions == nil {
+		gb.selfActions = make(map[string]ActionHandler[T])
+	}
+	gb.selfActions[name] = handler
 }
 
 func (gb *GroupBuilder[T]) Node(id NodeID, configure func(*NodeBuilder[T])) {
@@ -104,11 +108,16 @@ func (b *Builder[T]) Build() (*Graph[T], error) {
 		if _, exists := nodes[nb.id]; exists {
 			return nil, fmt.Errorf("%w: duplicate node %q", ErrGraphInvalid, nb.id)
 		}
+		selfActions := nb.selfActions
+		if selfActions == nil && len(nb.selfActions) == 0 {
+			selfActions = nil
+		}
 		nodes[nb.id] = &NodeDef[T]{
-			ID:      nb.id,
-			Actions: nb.actions,
-			OnEnter: nb.onEnter,
-			OnExit:  nb.onExit,
+			ID:          nb.id,
+			Transitions: nb.transitions,
+			SelfActions: selfActions,
+			OnEnter:     nb.onEnter,
+			OnExit:      nb.onExit,
 		}
 	}
 
@@ -124,11 +133,20 @@ func (b *Builder[T]) Build() (*Graph[T], error) {
 			}
 			nodeGroupMap[nb.id] = gb.name
 
-			var actions []ActionDef[T]
-			for _, h := range gb.selfActions {
-				actions = append(actions, ActionDef[T]{Kind: SelfAction, Handler: h})
+			// Merge self-actions: check for name conflicts
+			var merged map[string]ActionHandler[T]
+			if len(gb.selfActions) > 0 || len(nb.selfActions) > 0 {
+				merged = make(map[string]ActionHandler[T])
+				for name, h := range gb.selfActions {
+					merged[name] = h
+				}
+				for name, h := range nb.selfActions {
+					if _, conflict := merged[name]; conflict {
+						return nil, fmt.Errorf("%w: %q in group %q and node %q", ErrSelfActionConflict, name, gb.name, nb.id)
+					}
+					merged[name] = h
+				}
 			}
-			actions = append(actions, nb.actions...)
 
 			var onEnter []Hook[T]
 			if gb.onEnter != nil {
@@ -143,10 +161,11 @@ func (b *Builder[T]) Build() (*Graph[T], error) {
 			}
 
 			nodes[nb.id] = &NodeDef[T]{
-				ID:      nb.id,
-				Actions: actions,
-				OnEnter: onEnter,
-				OnExit:  onExit,
+				ID:          nb.id,
+				Transitions: nb.transitions,
+				SelfActions: merged,
+				OnEnter:     onEnter,
+				OnExit:      onExit,
 			}
 		}
 	}
@@ -163,19 +182,15 @@ func (b *Builder[T]) Build() (*Graph[T], error) {
 
 	// Validate NodeEnd has no transitions
 	endNode := nodes[NodeEnd]
-	for _, a := range endNode.Actions {
-		if a.Kind == Transition {
-			return nil, fmt.Errorf("%w: end node %q must not have transitions", ErrGraphInvalid, NodeEnd)
-		}
+	if len(endNode.Transitions) > 0 {
+		return nil, fmt.Errorf("%w: end node %q must not have transitions", ErrGraphInvalid, NodeEnd)
 	}
 
 	// Validate all transition targets exist
 	for _, node := range nodes {
-		for _, a := range node.Actions {
-			if a.Kind == Transition {
-				if _, exists := nodes[a.Target]; !exists {
-					return nil, fmt.Errorf("%w: transition target %q from node %q not found", ErrGraphInvalid, a.Target, node.ID)
-				}
+		for _, t := range node.Transitions {
+			if _, exists := nodes[t.Target]; !exists {
+				return nil, fmt.Errorf("%w: transition target %q from node %q not found", ErrGraphInvalid, t.Target, node.ID)
 			}
 		}
 	}
@@ -211,10 +226,8 @@ func bfs[T any](start NodeID, nodes map[NodeID]*NodeDef[T], reverse bool) map[No
 	if reverse {
 		reverseAdj := make(map[NodeID][]NodeID)
 		for _, node := range nodes {
-			for _, a := range node.Actions {
-				if a.Kind == Transition {
-					reverseAdj[a.Target] = append(reverseAdj[a.Target], node.ID)
-				}
+			for _, t := range node.Transitions {
+				reverseAdj[t.Target] = append(reverseAdj[t.Target], node.ID)
 			}
 		}
 		for len(queue) > 0 {
@@ -232,10 +245,10 @@ func bfs[T any](start NodeID, nodes map[NodeID]*NodeDef[T], reverse bool) map[No
 			cur := queue[0]
 			queue = queue[1:]
 			node := nodes[cur]
-			for _, a := range node.Actions {
-				if a.Kind == Transition && !visited[a.Target] {
-					visited[a.Target] = true
-					queue = append(queue, a.Target)
+			for _, t := range node.Transitions {
+				if !visited[t.Target] {
+					visited[t.Target] = true
+					queue = append(queue, t.Target)
 				}
 			}
 		}

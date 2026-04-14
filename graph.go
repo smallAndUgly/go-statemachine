@@ -13,9 +13,15 @@ func (g *Graph[T]) Node(id NodeID) (NodeDef[T], bool) {
 		return NodeDef[T]{}, false
 	}
 	def := NodeDef[T]{ID: n.ID}
-	if len(n.Actions) > 0 {
-		def.Actions = make([]ActionDef[T], len(n.Actions))
-		copy(def.Actions, n.Actions)
+	if len(n.Transitions) > 0 {
+		def.Transitions = make([]TransitionDef[T], len(n.Transitions))
+		copy(def.Transitions, n.Transitions)
+	}
+	if len(n.SelfActions) > 0 {
+		def.SelfActions = make(map[string]ActionHandler[T], len(n.SelfActions))
+		for k, v := range n.SelfActions {
+			def.SelfActions[k] = v
+		}
 	}
 	if len(n.OnEnter) > 0 {
 		def.OnEnter = make([]Hook[T], len(n.OnEnter))

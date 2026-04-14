@@ -5,10 +5,10 @@ import "errors"
 var (
 	ErrGraphInvalid         = errors.New("statemachine: graph validation failed")
 	ErrNodeInMultipleGroups = errors.New("statemachine: node belongs to multiple groups")
+	ErrSelfActionConflict   = errors.New("statemachine: self-action name conflict between group and node")
 	ErrMachineNotRunning    = errors.New("statemachine: machine is not running")
 	ErrNoTransition         = errors.New("statemachine: no transition to target state from current node")
-	ErrInvalidActionIndex   = errors.New("statemachine: invalid action index")
-	ErrNotSelfAction        = errors.New("statemachine: action at index is not a self-action")
+	ErrSelfActionNotFound   = errors.New("statemachine: self-action not found by name")
 	ErrCancelPending        = errors.New("statemachine: cancel is pending, waiting for completion")
 	ErrOnEnterFailed        = errors.New("statemachine: OnEnter hook failed after commit")
 	ErrOnMachineExitFailed  = errors.New("statemachine: OnMachineExit hook failed after commit")

@@ -76,10 +76,10 @@ func buildOrderGraph(t *testing.T) *Graph[testMeta] {
 	})
 
 	b.Group("fulfillment", func(g *GroupBuilder[testMeta]) {
-		g.Self(ActionHandlerFunc[testMeta](func(ctx Context[testMeta]) error { return nil }))
+		g.Self("audit", ActionHandlerFunc[testMeta](func(ctx Context[testMeta]) error { return nil }))
 
 		g.Node("paid", func(n *NodeBuilder[testMeta]) {
-			n.Self(ActionHandlerFunc[testMeta](func(ctx Context[testMeta]) error { return nil }))
+			n.Self("retry", ActionHandlerFunc[testMeta](func(ctx Context[testMeta]) error { return nil }))
 			n.Transition("shipped", ActionHandlerFunc[testMeta](func(ctx Context[testMeta]) error { return nil }))
 		})
 		g.Node("shipped", func(n *NodeBuilder[testMeta]) {
@@ -210,17 +210,17 @@ func TestGroupExpansionActions(t *testing.T) {
 	if !ok {
 		t.Fatal("expected paid node to exist")
 	}
-	if len(paid.Actions) != 3 {
-		t.Fatalf("expected 3 actions on paid, got %d", len(paid.Actions))
+	if len(paid.Transitions) != 1 || paid.Transitions[0].Target != "shipped" {
+		t.Fatalf("expected 1 transition to shipped, got %v", paid.Transitions)
 	}
-	if paid.Actions[0].Kind != SelfAction {
-		t.Fatal("expected action[0] to be SelfAction (group)")
+	if len(paid.SelfActions) != 2 {
+		t.Fatalf("expected 2 self-actions on paid, got %d", len(paid.SelfActions))
 	}
-	if paid.Actions[1].Kind != SelfAction {
-		t.Fatal("expected action[1] to be SelfAction (node)")
+	if _, ok := paid.SelfActions["audit"]; !ok {
+		t.Fatal("expected self-action \"audit\" (from group)")
 	}
-	if paid.Actions[2].Kind != Transition || paid.Actions[2].Target != "shipped" {
-		t.Fatal("expected action[2] to be Transition to shipped")
+	if _, ok := paid.SelfActions["retry"]; !ok {
+		t.Fatal("expected self-action \"retry\" (from node)")
 	}
 }
 
@@ -348,7 +348,7 @@ func TestTransitToWithSelfActions(t *testing.T) {
 	m, _ := mgr.Create(ctx, "order-1")
 	transit(t, m, ctx, "pending", "paid")
 
-	if err := m.TransitTo(ctx, "shipped", 0, 1); err != nil {
+	if err := m.TransitTo(ctx, "shipped", "audit", "retry"); err != nil {
 		t.Fatal(err)
 	}
 	if m.CurrentNode() != "shipped" {
@@ -363,12 +363,12 @@ func TestTransitToWithInvalidSelfActionIndex(t *testing.T) {
 	m, _ := mgr.Create(ctx, "order-1")
 	transit(t, m, ctx, "pending", "paid")
 
-	err := m.TransitTo(ctx, "shipped", 99)
-	if !errors.Is(err, ErrInvalidActionIndex) {
-		t.Fatalf("expected ErrInvalidActionIndex, got %v", err)
+	err := m.TransitTo(ctx, "shipped", "nonexistent")
+	if !errors.Is(err, ErrSelfActionNotFound) {
+		t.Fatalf("expected ErrSelfActionNotFound, got %v", err)
 	}
 	if m.CurrentNode() != "paid" {
-		t.Fatal("state should not change on invalid action index")
+		t.Fatal("state should not change on invalid self-action name")
 	}
 }
 
@@ -379,9 +379,10 @@ func TestTransitToWithTransitionIndexAsSelfAction(t *testing.T) {
 	m, _ := mgr.Create(ctx, "order-1")
 	transit(t, m, ctx, "pending", "paid")
 
-	err := m.TransitTo(ctx, "shipped", 2)
-	if !errors.Is(err, ErrNotSelfAction) {
-		t.Fatalf("expected ErrNotSelfAction, got %v", err)
+	// "shipped" is a transition target, not a self-action name — must return ErrSelfActionNotFound
+	err := m.TransitTo(ctx, "shipped", "shipped")
+	if !errors.Is(err, ErrSelfActionNotFound) {
+		t.Fatalf("expected ErrSelfActionNotFound, got %v", err)
 	}
 }
 
@@ -394,7 +395,7 @@ func TestRunSelf(t *testing.T) {
 	m, _ := mgr.Create(ctx, "order-1")
 	transit(t, m, ctx, "pending", "paid")
 
-	if err := m.RunSelf(ctx, 0); err != nil {
+	if err := m.RunSelf(ctx, "audit"); err != nil {
 		t.Fatal(err)
 	}
 	if m.CurrentNode() != "paid" {
@@ -409,9 +410,9 @@ func TestRunSelfOnTransitionIndex(t *testing.T) {
 	m, _ := mgr.Create(ctx, "order-1")
 	transit(t, m, ctx, "pending", "paid")
 
-	err := m.RunSelf(ctx, 2)
-	if !errors.Is(err, ErrNotSelfAction) {
-		t.Fatalf("expected ErrNotSelfAction, got %v", err)
+	err := m.RunSelf(ctx, "nonexistent")
+	if !errors.Is(err, ErrSelfActionNotFound) {
+		t.Fatalf("expected ErrSelfActionNotFound, got %v", err)
 	}
 }
 
@@ -421,9 +422,9 @@ func TestRunSelfInvalidIndex(t *testing.T) {
 	mgr := NewManager(g)
 	m, _ := mgr.Create(ctx, "order-1")
 
-	err := m.RunSelf(ctx, 99)
-	if !errors.Is(err, ErrInvalidActionIndex) {
-		t.Fatalf("expected ErrInvalidActionIndex, got %v", err)
+	err := m.RunSelf(ctx, "nonexistent")
+	if !errors.Is(err, ErrSelfActionNotFound) {
+		t.Fatalf("expected ErrSelfActionNotFound, got %v", err)
 	}
 }
 
@@ -434,7 +435,7 @@ func TestRunSelfNotRunning(t *testing.T) {
 	m, _ := mgr.Create(ctx, "order-1")
 	transit(t, m, ctx, "pending", "paid", "shipped", NodeEnd)
 
-	err := m.RunSelf(ctx, 0)
+	err := m.RunSelf(ctx, "audit")
 	if !errors.Is(err, ErrMachineNotRunning) {
 		t.Fatalf("expected ErrMachineNotRunning, got %v", err)
 	}
@@ -1179,14 +1180,14 @@ func TestGraphNodeSliceImmutability(t *testing.T) {
 	g := buildOrderGraph(t)
 	node, _ := g.Node("paid")
 
-	if len(node.Actions) == 0 {
-		t.Fatal("expected actions on paid")
+	if len(node.Transitions) == 0 {
+		t.Fatal("expected transitions on paid")
 	}
-	node.Actions[0] = ActionDef[testMeta]{Kind: Transition, Target: "hacked"}
+	node.Transitions[0] = TransitionDef[testMeta]{Target: "hacked"}
 
 	original, _ := g.Node("paid")
-	if original.Actions[0].Kind != SelfAction {
-		t.Fatal("graph Actions slice was mutated through Node() return")
+	if original.Transitions[0].Target != "shipped" {
+		t.Fatal("graph Transitions slice was mutated through Node() return")
 	}
 }
 
@@ -1241,12 +1242,12 @@ func buildChaosGraph(t *testing.T, hooks *chaosHooks[testMeta]) *Graph[testMeta]
 	b.Group("approval", func(g *GroupBuilder[testMeta]) {
 		g.OnEnter(hooks.track("enter:approval-group"))
 		g.OnExit(hooks.track("exit:approval-group"))
-		g.Self(ActionHandlerFunc[testMeta](hooks.handler("approval:audit")))
+		g.Self("audit", ActionHandlerFunc[testMeta](hooks.handler("approval:audit")))
 
 		g.Node("reviewing", func(n *NodeBuilder[testMeta]) {
 			n.OnEnter(hooks.track("enter:reviewing"))
 			n.OnExit(hooks.track("exit:reviewing"))
-			n.Self(ActionHandlerFunc[testMeta](hooks.handler("reviewing:poll")))
+			n.Self("poll", ActionHandlerFunc[testMeta](hooks.handler("reviewing:poll")))
 			n.Transition("approved", ActionHandlerFunc[testMeta](hooks.handler("reviewing>approved")))
 			n.Transition("rejected", ActionHandlerFunc[testMeta](hooks.handler("reviewing>rejected")))
 		})
@@ -1260,7 +1261,7 @@ func buildChaosGraph(t *testing.T, hooks *chaosHooks[testMeta]) *Graph[testMeta]
 	b.Group("fulfillment", func(g *GroupBuilder[testMeta]) {
 		g.OnEnter(hooks.track("enter:fulfillment-group"))
 		g.OnExit(hooks.track("exit:fulfillment-group"))
-		g.Self(ActionHandlerFunc[testMeta](hooks.handler("fulfillment:log")))
+		g.Self("log", ActionHandlerFunc[testMeta](hooks.handler("fulfillment:log")))
 
 		g.Node("processing", func(n *NodeBuilder[testMeta]) {
 			n.OnEnter(hooks.track("enter:processing"))
@@ -1276,7 +1277,7 @@ func buildChaosGraph(t *testing.T, hooks *chaosHooks[testMeta]) *Graph[testMeta]
 		g.Node("failed", func(n *NodeBuilder[testMeta]) {
 			n.OnEnter(hooks.track("enter:failed"))
 			n.OnExit(hooks.track("exit:failed"))
-			n.Self(ActionHandlerFunc[testMeta](hooks.handler("failed:retry-prep")))
+			n.Self("retry-prep", ActionHandlerFunc[testMeta](hooks.handler("failed:retry-prep")))
 			n.Transition("shipping", ActionHandlerFunc[testMeta](hooks.handler("failed>shipping")))
 		})
 	})
@@ -1374,10 +1375,10 @@ func TestChaos_RapidFireInvalidCalls(t *testing.T) {
 		}
 	}
 
-	for _, idx := range []int{-1, 100, 999, -999} {
-		err := m.RunSelf(ctx, idx)
-		if !errors.Is(err, ErrInvalidActionIndex) {
-			t.Fatalf("expected ErrInvalidActionIndex for idx=%d, got %v", idx, err)
+	for _, name := range []string{"nonexistent", "invalid", "fake", "gone"} {
+		err := m.RunSelf(ctx, name)
+		if !errors.Is(err, ErrSelfActionNotFound) {
+			t.Fatalf("expected ErrSelfActionNotFound for name=%s, got %v", name, err)
 		}
 	}
 }
@@ -1476,7 +1477,7 @@ func TestChaos_MachineExitCrashOnCompletion(t *testing.T) {
 	if err := m.TransitTo(ctx, "init"); !errors.Is(err, ErrMachineNotRunning) {
 		t.Fatalf("expected ErrMachineNotRunning, got %v", err)
 	}
-	if err := m.RunSelf(ctx, 0); !errors.Is(err, ErrMachineNotRunning) {
+	if err := m.RunSelf(ctx, "audit"); !errors.Is(err, ErrMachineNotRunning) {
 		t.Fatalf("expected ErrMachineNotRunning on RunSelf, got %v", err)
 	}
 	if err := m.Cancel(ctx, true); !errors.Is(err, ErrMachineNotRunning) {
@@ -1668,14 +1669,14 @@ func TestChaos_ConcurrentHammering(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			errs[idx] = m.RunSelf(ctx, 0)
+			errs[idx] = m.RunSelf(ctx, "audit")
 		}(i)
 	}
 	for i := 60; i < 90; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			errs[idx] = m.RunSelf(ctx, 1)
+			errs[idx] = m.RunSelf(ctx, "poll")
 		}(i)
 	}
 	for i := 90; i < 100; i++ {
@@ -1775,8 +1776,8 @@ func TestChaos_FailLoopForceRecoverComplete(t *testing.T) {
 		t.Fatal("expected failed")
 	}
 
-	m.RunSelf(ctx, 0)
-	m.RunSelf(ctx, 1)
+	m.RunSelf(ctx, "log")
+	m.RunSelf(ctx, "retry-prep")
 
 	hooks.fail("failed>shipping", errors.New("shipping API down"))
 	for i := 0; i < 3; i++ {
@@ -1875,7 +1876,7 @@ func TestChaos_SelfActionFailureMidTransitTo(t *testing.T) {
 	transit(t, m, ctx, "init", "reviewing", "approved", "processing")
 
 	hooks.reset()
-	if err := m.TransitTo(ctx, "shipping", 0); err != nil {
+	if err := m.TransitTo(ctx, "shipping", "log"); err != nil {
 		t.Fatal(err)
 	}
 	trace := hooks.getTrace()
@@ -1887,7 +1888,7 @@ func TestChaos_SelfActionFailureMidTransitTo(t *testing.T) {
 	hooks.reset()
 
 	hooks.fail("fulfillment:log", errors.New("logging service crashed"))
-	err := m.TransitTo(ctx, "shipping", 0)
+	err := m.TransitTo(ctx, "shipping", "log")
 	if err == nil || err.Error() != "logging service crashed" {
 		t.Fatalf("expected logging crash, got %v", err)
 	}
@@ -1896,9 +1897,9 @@ func TestChaos_SelfActionFailureMidTransitTo(t *testing.T) {
 	}
 
 	hooks.unfail("fulfillment:log")
-	err = m.TransitTo(ctx, "shipping", 1)
-	if !errors.Is(err, ErrNotSelfAction) {
-		t.Fatalf("expected ErrNotSelfAction for transition index, got %v", err)
+	err = m.TransitTo(ctx, "shipping", "nonexistent")
+	if !errors.Is(err, ErrSelfActionNotFound) {
+		t.Fatalf("expected ErrSelfActionNotFound for unknown self-action name, got %v", err)
 	}
 }
 

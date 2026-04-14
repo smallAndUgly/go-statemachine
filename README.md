@@ -115,25 +115,26 @@ A vertex in the graph representing a discrete state.
 | Field | Type | Description |
 |-------|------|-------------|
 | `ID` | `NodeID` | Unique identifier |
-| `Actions` | `[]ActionDef[T]` | Ordered list: Group SelfActions → Node SelfActions → Transitions |
+| `Transitions` | `[]TransitionDef[T]` | Transition list, indexed by target node |
+| `SelfActions` | `map[string]ActionHandler[T]` | Named self-actions (name → handler), includes Group-expanded actions |
 | `OnEnter` | `[]Hook[T]` | Entry hooks: Group.OnEnter → Node.OnEnter |
 | `OnExit` | `[]Hook[T]` | Exit hooks: Node.OnExit → Group.OnExit |
 
 ### Action
 
-An operation unit attached to a node, identified by index.
+An operation unit attached to a node.
 
 | Kind | Description |
 |------|-------------|
-| `Transition` | Drives the machine to a different node. |
-| `SelfAction` | Executed on the current node without state change. |
+| **Transition** | Drives the machine to a different node. **Handler is optional** — omitting the handler makes it a pure state recording (event mode). |
+| **SelfAction** | Identified by **name**, executed on the current node without state change. Typical uses: spin, retry, data collection. |
 
 ### Group
 
 A build-time organizational concept. Groups share hooks and self-actions across member nodes.
 
 - **Hook wrapping**: OnEnter → `Group.OnEnter` then `Node.OnEnter`; OnExit → `Node.OnExit` then `Group.OnExit`
-- **SelfAction merging**: Group self-actions prepended to each member node's action list
+- **SelfAction merging**: Group self-actions merged into each member node's `SelfActions` map; name conflicts fail at `Build()`
 - A node belongs to **at most one** group
 - Groups are **expanded at build time** — no runtime Group struct exists
 
@@ -158,7 +159,8 @@ b.Node(sm.NodeStart, func(n *sm.NodeBuilder[OrderMeta]) {
 ```go
 b.Node("pending", func(n *sm.NodeBuilder[OrderMeta]) {
     n.Transition("approved", myHandler)
-    n.Self(auditHandler)
+    n.Transition("rejected")              // no handler — event mode
+    n.Self("audit", auditHandler)          // named self-action
     n.OnEnter(func(ctx sm.Context[OrderMeta]) error {
         log.Println("Entering pending")
         return nil
@@ -174,7 +176,11 @@ b.Node("pending", func(n *sm.NodeBuilder[OrderMeta]) {
 
 ```go
 b.Node("shipped", func(n *sm.NodeBuilder[OrderMeta]) {
-    n.Transition(sm.NodeEnd, completeHandler)
+    n.Transition(sm.NodeEnd, completeHandler) // with handler
+})
+
+b.Node("cancelled", func(n *sm.NodeBuilder[OrderMeta]) {
+    n.Transition(sm.NodeEnd)                  // no handler — event mode
 })
 // NodeEnd is auto-created if not explicitly declared
 ```
@@ -191,7 +197,7 @@ b.Group("fulfillment", func(g *sm.GroupBuilder[OrderMeta]) {
         log.Println("Leaving fulfillment phase")
         return nil
     })
-    g.Self(sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+    g.Self("audit", sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
         log.Println("Fulfillment audit")
         return nil
     }))
@@ -235,6 +241,7 @@ graph, err := b.Build()
 | 4 | `NodeEnd` has no outgoing transitions | `ErrGraphInvalid` |
 | 5 | All transition targets exist | `ErrGraphInvalid` |
 | 6 | All nodes reachable from `NodeStart` AND can reach `NodeEnd` (BFS) | `ErrGraphInvalid` |
+| 7 | Group and node self-action names do not conflict | `ErrSelfActionConflict` |
 
 ---
 
@@ -260,19 +267,19 @@ m, err := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "ORD-0
 ```go
 err := m.TransitTo(ctx, "paid")
 
-// With self-actions executed first
-err := m.TransitTo(ctx, "shipped", 0, 1)
+// With named self-actions executed first
+err := m.TransitTo(ctx, "shipped", "audit")
 ```
 
 **Execution order within `TransitTo`**:
 
 ```
 1. Check cancelPending → if true, cancel immediately
-2. Find transition action to target node
+2. Find transition to target node
 3. Pre-commit (abort on any failure, no state change):
-   a. Execute specified self-actions (by index)
+   a. Execute specified self-actions (by name)
    b. Run current node's OnExit hooks
-   c. Execute transition handler
+   c. Execute transition handler (if present; skip if nil)
 4. ━━━ Commit point ━━━ (current node updated)
 5. Post-commit (no rollback):
    a. Run target node's OnEnter hooks
@@ -283,7 +290,7 @@ err := m.TransitTo(ctx, "shipped", 0, 1)
 ### Running Self-Actions
 
 ```go
-err := m.RunSelf(ctx, 0)
+err := m.RunSelf(ctx, "audit")
 ```
 
 ### Cancelling
@@ -492,8 +499,7 @@ All errors are **sentinel errors** checkable with `errors.Is`:
 |-------|-------------|
 | `ErrMachineNotRunning` | Operation attempted on a completed or cancelled machine |
 | `ErrNoTransition` | No transition from current node to specified target |
-| `ErrInvalidActionIndex` | Self-action index out of range |
-| `ErrNotSelfAction` | Action at the specified index is not a `SelfAction` |
+| `ErrSelfActionNotFound` | Self-action with specified name not found on current node |
 | `ErrCancelPending` | `TransitTo` detected a pending cancel and finalized cancellation |
 | `ErrNodeNotFound` | `ForceState` target node does not exist in the graph |
 
@@ -504,6 +510,12 @@ All errors are **sentinel errors** checkable with `errors.Is`:
 | `ErrOnEnterFailed` | OnEnter hook failed after state was committed |
 | `ErrOnMachineExitFailed` | OnMachineExit hook failed after machine marked terminal |
 | `ErrStoreFailure` | Persistence callback failed after state committed |
+
+### Build-time Errors (additional)
+
+| Error | Description |
+|-------|-------------|
+| `ErrSelfActionConflict` | Group and node define a self-action with the same name |
 
 ### Manager Errors
 
@@ -566,7 +578,7 @@ func main() {
             log.Printf("[%s] Entering fulfillment", ctx.MachineID)
             return nil
         })
-        g.Self(sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+        g.Self("audit", sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
             log.Printf("[%s] Audit log", ctx.MachineID)
             return nil
         }))
@@ -585,10 +597,7 @@ func main() {
     })
 
     b.Node("cancelled", func(n *sm.NodeBuilder[OrderMeta]) {
-        n.Transition(sm.NodeEnd, sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
-            log.Printf("[%s] Cancellation archived", ctx.MachineID)
-            return nil
-        }))
+        n.Transition(sm.NodeEnd) // no handler — event mode
     })
 
     graph, _ := b.Build()
@@ -598,7 +607,7 @@ func main() {
     m, _ := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "ORD-001", Amount: 99.90}))
     m.TransitTo(ctx, "pending")
     m.TransitTo(ctx, "paid")
-    m.TransitTo(ctx, "shipped", 0) // run group self-action before shipping
+    m.TransitTo(ctx, "shipped", "audit") // run named self-action before shipping
     m.TransitTo(ctx, sm.NodeEnd)
     log.Printf("order-001 completed=%v", m.IsCompleted())
 
@@ -670,12 +679,13 @@ func main() {
 | Type | Description |
 |------|-------------|
 | `NodeID` | `string` — unique node identifier |
-| `ActionKind` | `int` — `Transition` or `SelfAction` |
+| `ActionKind` | _Removed_ — `Transition` and `SelfAction` are structurally separated |
 | `MachineState` | `int` — `MachineRunning`, `MachineCompleted`, `MachineCancelled` |
 | `Context[T]` | Execution context; embeds `context.Context`, typed `Metadata T` |
 | `ActionHandler[T]` | Interface: `Execute(Context[T]) error` |
 | `ActionHandlerFunc[T]` | `func(Context[T]) error` — adapts a function to `ActionHandler[T]` |
 | `Hook[T]` | `func(Context[T]) error` — lifecycle callback |
+| `TransitionDef[T]` | Transition definition: `Target NodeID`, optional `Handler ActionHandler[T]` |
 | `Snapshot[T]` | JSON-serializable machine state for persistence |
 
 ### Builder
@@ -696,7 +706,7 @@ func main() {
 | `New[T](id, graph, opts...)` | Create a machine at `NodeStart` |
 | `FromSnapshot[T](graph, snap)` | Restore a machine from snapshot |
 | `m.TransitTo(ctx, target, selfActions...)` | Drive transition |
-| `m.RunSelf(ctx, index)` | Execute a self-action |
+| `m.RunSelf(ctx, name)` | Execute a named self-action |
 | `m.Cancel(ctx, force)` | Cancel the machine |
 | `m.ForceState(ctx, node)` | Jump to any node |
 | `m.BuildContext(ctx)` | Build execution context |

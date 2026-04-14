@@ -115,25 +115,26 @@ func main() {
 | 字段 | 类型 | 描述 |
 |------|------|------|
 | `ID` | `NodeID` | 唯一标识 |
-| `Actions` | `[]ActionDef[T]` | 有序列表：组自操作 → 节点自操作 → 转换 |
+| `Transitions` | `[]TransitionDef[T]` | 推进行动列表，按目标节点索引 |
+| `SelfActions` | `map[string]ActionHandler[T]` | 命名自操作（name → handler），含 Group 展开后的自操作 |
 | `OnEnter` | `[]Hook[T]` | 入口钩子：Group.OnEnter → Node.OnEnter |
 | `OnExit` | `[]Hook[T]` | 出口钩子：Node.OnExit → Group.OnExit |
 
 ### 操作（Action）
 
-附加在节点上的操作单元，通过索引标识。
+附加在节点上的操作单元。
 
 | 类型 | 描述 |
 |------|------|
-| `Transition` | 驱动机器到另一个节点。 |
-| `SelfAction` | 在当前节点上执行，不改变状态。 |
+| **Transition** | 驱动机器到另一个节点。**Handler 可选** — 不指定时为纯状态记录（事件模式）。 |
+| **SelfAction** | 通过**名称**标识，在当前节点上执行，不改变状态。典型场景：自旋、重试、数据采集。 |
 
 ### 组（Group）
 
 构建期的组织概念。组在成员节点间共享钩子和自操作。
 
 - **钩子包装**：OnEnter → `Group.OnEnter` 然后 `Node.OnEnter`；OnExit → `Node.OnExit` 然后 `Group.OnExit`
-- **自操作合并**：组自操作被前置到每个成员节点的操作列表
+- **自操作合并**：组自操作合并到每个成员节点的 `SelfActions` map 中，名称冲突则 `Build()` 报错
 - 一个节点最多属于**一个**组
 - 组在**构建期展开**，运行时没有 Group 结构体
 
@@ -158,7 +159,8 @@ b.Node(sm.NodeStart, func(n *sm.NodeBuilder[OrderMeta]) {
 ```go
 b.Node("pending", func(n *sm.NodeBuilder[OrderMeta]) {
     n.Transition("approved", myHandler)
-    n.Self(auditHandler)
+    n.Transition("rejected")              // 无 handler — 事件模式
+    n.Self("audit", auditHandler)          // 命名自操作
     n.OnEnter(func(ctx sm.Context[OrderMeta]) error {
         log.Println("进入 pending")
         return nil
@@ -174,7 +176,11 @@ b.Node("pending", func(n *sm.NodeBuilder[OrderMeta]) {
 
 ```go
 b.Node("shipped", func(n *sm.NodeBuilder[OrderMeta]) {
-    n.Transition(sm.NodeEnd, completeHandler)
+    n.Transition(sm.NodeEnd, completeHandler) // 有 Handler
+})
+
+b.Node("cancelled", func(n *sm.NodeBuilder[OrderMeta]) {
+    n.Transition(sm.NodeEnd)                  // 无 Handler — 事件模式
 })
 // 未显式声明时 NodeEnd 自动创建
 ```
@@ -191,7 +197,7 @@ b.Group("fulfillment", func(g *sm.GroupBuilder[OrderMeta]) {
         log.Println("离开履约阶段")
         return nil
     })
-    g.Self(sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+    g.Self("audit", sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
         log.Println("履约审计")
         return nil
     }))
@@ -235,6 +241,7 @@ graph, err := b.Build()
 | 4 | `NodeEnd` 无出边 | `ErrGraphInvalid` |
 | 5 | 所有 Transition 目标存在 | `ErrGraphInvalid` |
 | 6 | 所有节点从 `NodeStart` 可达且能到达 `NodeEnd`（BFS） | `ErrGraphInvalid` |
+| 7 | Group 与 Node 的自操作名称不得冲突 | `ErrSelfActionConflict` |
 
 ---
 
@@ -260,8 +267,8 @@ m, err := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "ORD-0
 ```go
 err := m.TransitTo(ctx, "paid")
 
-// 先执行自操作再转换
-err := m.TransitTo(ctx, "shipped", 0, 1)
+// 先执行命名自操作再转换
+err := m.TransitTo(ctx, "shipped", "audit")
 ```
 
 **`TransitTo` 内部执行顺序**：
@@ -270,9 +277,9 @@ err := m.TransitTo(ctx, "shipped", 0, 1)
 1. 检查 cancelPending → 为 true 则立即取消
 2. 查找到目标节点的 Transition
 3. 预提交（任何失败即中止，不改变状态）：
-   a. 执行指定的自操作（按索引）
+   a. 按名称执行指定的自操作
    b. 运行当前节点的 OnExit 钩子
-   c. 执行 Transition Handler
+   c. 执行 Transition Handler（若有；无则跳过）
 4. ━━━ 提交点 ━━━（当前节点已更新）
 5. 后提交（不回滚）：
    a. 运行目标节点的 OnEnter 钩子
@@ -283,7 +290,7 @@ err := m.TransitTo(ctx, "shipped", 0, 1)
 ### 执行自操作
 
 ```go
-err := m.RunSelf(ctx, 0)
+err := m.RunSelf(ctx, "audit")
 ```
 
 ### 取消
@@ -492,8 +499,7 @@ type Snapshot[T any] struct {
 |------|------|
 | `ErrMachineNotRunning` | 对已完成或已取消的机器执行操作 |
 | `ErrNoTransition` | 当前节点到目标节点没有 Transition |
-| `ErrInvalidActionIndex` | 自操作索引越界 |
-| `ErrNotSelfAction` | 指定索引的操作不是 `SelfAction` |
+| `ErrSelfActionNotFound` | 当前节点上未找到指定名称的自操作 |
 | `ErrCancelPending` | `TransitTo` 检测到挂起的取消并完成了取消操作 |
 | `ErrNodeNotFound` | `ForceState` 目标节点在图中不存在 |
 
@@ -504,6 +510,12 @@ type Snapshot[T any] struct {
 | `ErrOnEnterFailed` | 状态已提交后 OnEnter 钩子失败 |
 | `ErrOnMachineExitFailed` | 机器标记为终态后 OnMachineExit 钩子失败 |
 | `ErrStoreFailure` | 状态已提交后持久化回调失败 |
+
+### 构建期错误（补充）
+
+| 错误 | 描述 |
+|------|------|
+| `ErrSelfActionConflict` | Group 和 Node 定义了同名的自操作 |
 
 ### Manager 错误
 
@@ -566,7 +578,7 @@ func main() {
             log.Printf("[%s] 进入履约阶段", ctx.MachineID)
             return nil
         })
-        g.Self(sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+        g.Self("audit", sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
             log.Printf("[%s] 审计日志", ctx.MachineID)
             return nil
         }))
@@ -585,10 +597,7 @@ func main() {
     })
 
     b.Node("cancelled", func(n *sm.NodeBuilder[OrderMeta]) {
-        n.Transition(sm.NodeEnd, sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
-            log.Printf("[%s] 取消归档", ctx.MachineID)
-            return nil
-        }))
+        n.Transition(sm.NodeEnd) // 无 Handler — 事件模式
     })
 
     graph, _ := b.Build()
@@ -598,7 +607,7 @@ func main() {
     m, _ := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "ORD-001", Amount: 99.90}))
     m.TransitTo(ctx, "pending")
     m.TransitTo(ctx, "paid")
-    m.TransitTo(ctx, "shipped", 0) // 发货前执行组自操作
+    m.TransitTo(ctx, "shipped", "audit") // 发货前执行命名自操作
     m.TransitTo(ctx, sm.NodeEnd)
     log.Printf("order-001 completed=%v", m.IsCompleted())
 
@@ -670,12 +679,13 @@ func main() {
 | 类型 | 描述 |
 |------|------|
 | `NodeID` | `string` — 唯一节点标识 |
-| `ActionKind` | `int` — `Transition` 或 `SelfAction` |
+| `ActionKind` | _已移除_ — `Transition` 和 `SelfAction` 已结构化分离 |
 | `MachineState` | `int` — `MachineRunning`、`MachineCompleted`、`MachineCancelled` |
 | `Context[T]` | 执行上下文；内嵌 `context.Context`，类型化 `Metadata T` |
 | `ActionHandler[T]` | 接口：`Execute(Context[T]) error` |
 | `ActionHandlerFunc[T]` | `func(Context[T]) error` — 将函数适配为 `ActionHandler[T]` |
 | `Hook[T]` | `func(Context[T]) error` — 生命周期回调 |
+| `TransitionDef[T]` | 推进行动定义：`Target NodeID`，可选 `Handler ActionHandler[T]` |
 | `Snapshot[T]` | 可 JSON 序列化的机器状态，用于持久化 |
 
 ### Builder
@@ -696,7 +706,7 @@ func main() {
 | `New[T](id, graph, opts...)` | 从 `NodeStart` 创建机器 |
 | `FromSnapshot[T](graph, snap)` | 从快照恢复机器 |
 | `m.TransitTo(ctx, target, selfActions...)` | 驱动转换 |
-| `m.RunSelf(ctx, index)` | 执行自操作 |
+| `m.RunSelf(ctx, name)` | 执行命名自操作 |
 | `m.Cancel(ctx, force)` | 取消机器 |
 | `m.ForceState(ctx, node)` | 跳转到任意节点 |
 | `m.BuildContext(ctx)` | 构建执行上下文 |

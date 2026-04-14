@@ -11,14 +11,6 @@ const (
 	NodeEnd   NodeID = "__end__"
 )
 
-// ActionKind distinguishes transition actions from self-actions.
-type ActionKind int
-
-const (
-	Transition ActionKind = iota
-	SelfAction
-)
-
 // MachineState represents the lifecycle state of a machine instance.
 type MachineState int
 
