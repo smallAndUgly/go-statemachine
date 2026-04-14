@@ -265,10 +265,15 @@ m, err := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "ORD-0
 ### 转换状态
 
 ```go
-err := m.TransitTo(ctx, "paid")
+// 无事件数据
+err := m.TransitTo(ctx, "paid", nil)
+
+// 携带单次调用事件数据（在所有 handler/hook 中通过 ctx.Event 访问）
+err := m.TransitTo(ctx, "filled", &ExecutionReport{CumFilledQty: qty})
 
 // 先执行命名自操作再转换
-err := m.TransitTo(ctx, "shipped", "audit")
+err := m.TransitTo(ctx, "shipped", nil, "audit")
+err := m.TransitTo(ctx, "shipped", &report, "audit", "log")
 ```
 
 **`TransitTo` 内部执行顺序**：
@@ -290,7 +295,28 @@ err := m.TransitTo(ctx, "shipped", "audit")
 ### 执行自操作
 
 ```go
-err := m.RunSelf(ctx, "audit")
+// 无事件数据
+err := m.RunSelf(ctx, "audit", nil)
+
+// 携带事件数据
+err := m.RunSelf(ctx, "poll", &PollResult{Status: "ok"})
+```
+
+### 向 Handler 传递单次调用数据
+
+`ctx.Event` 携带单次调用的瞬态数据 — 不持久化到快照。
+
+```go
+type FillReport struct{ CumFilledQty decimal.Decimal }
+
+fillHandler := sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+    report := ctx.Event.(*FillReport)
+    ctx.Metadata.FilledQty = report.CumFilledQty
+    return nil
+})
+
+// 调用侧：
+m.TransitTo(ctx, "filled", &FillReport{CumFilledQty: qty})
 ```
 
 ### 取消
@@ -362,6 +388,7 @@ type Context[T any] struct {
     CurrentNode NodeID
     State       MachineState
     Metadata    T
+    Event       any // 单次调用的瞬态数据；不持久化
 }
 ```
 
@@ -681,7 +708,7 @@ func main() {
 | `NodeID` | `string` — 唯一节点标识 |
 | `ActionKind` | _已移除_ — `Transition` 和 `SelfAction` 已结构化分离 |
 | `MachineState` | `int` — `MachineRunning`、`MachineCompleted`、`MachineCancelled` |
-| `Context[T]` | 执行上下文；内嵌 `context.Context`，类型化 `Metadata T` |
+| `Context[T]` | 执行上下文；内嵌 `context.Context`，类型化 `Metadata T`，单次调用瞬态数据 `Event any` |
 | `ActionHandler[T]` | 接口：`Execute(Context[T]) error` |
 | `ActionHandlerFunc[T]` | `func(Context[T]) error` — 将函数适配为 `ActionHandler[T]` |
 | `Hook[T]` | `func(Context[T]) error` — 生命周期回调 |

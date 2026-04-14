@@ -265,10 +265,15 @@ m, err := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "ORD-0
 ### Transitioning States
 
 ```go
-err := m.TransitTo(ctx, "paid")
+// No event data
+err := m.TransitTo(ctx, "paid", nil)
+
+// With per-call event data (available via ctx.Event in all handlers/hooks)
+err := m.TransitTo(ctx, "filled", &ExecutionReport{CumFilledQty: qty})
 
 // With named self-actions executed first
-err := m.TransitTo(ctx, "shipped", "audit")
+err := m.TransitTo(ctx, "shipped", nil, "audit")
+err := m.TransitTo(ctx, "shipped", &report, "audit", "log")
 ```
 
 **Execution order within `TransitTo`**:
@@ -290,7 +295,28 @@ err := m.TransitTo(ctx, "shipped", "audit")
 ### Running Self-Actions
 
 ```go
-err := m.RunSelf(ctx, "audit")
+// No event data
+err := m.RunSelf(ctx, "audit", nil)
+
+// With per-call event data
+err := m.RunSelf(ctx, "poll", &PollResult{Status: "ok"})
+```
+
+### Passing Per-Call Data to Handlers
+
+`ctx.Event` carries transient data for a single call — it is not persisted in snapshots.
+
+```go
+type FillReport struct{ CumFilledQty decimal.Decimal }
+
+fillHandler := sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+    report := ctx.Event.(*FillReport)
+    ctx.Metadata.FilledQty = report.CumFilledQty
+    return nil
+})
+
+// At call site:
+m.TransitTo(ctx, "filled", &FillReport{CumFilledQty: qty})
 ```
 
 ### Cancelling
@@ -362,6 +388,7 @@ type Context[T any] struct {
     CurrentNode NodeID
     State       MachineState
     Metadata    T
+    Event       any // per-call transient data; not persisted
 }
 ```
 
@@ -681,7 +708,7 @@ func main() {
 | `NodeID` | `string` — unique node identifier |
 | `ActionKind` | _Removed_ — `Transition` and `SelfAction` are structurally separated |
 | `MachineState` | `int` — `MachineRunning`, `MachineCompleted`, `MachineCancelled` |
-| `Context[T]` | Execution context; embeds `context.Context`, typed `Metadata T` |
+| `Context[T]` | Execution context; embeds `context.Context`, typed `Metadata T`, per-call `Event any` |
 | `ActionHandler[T]` | Interface: `Execute(Context[T]) error` |
 | `ActionHandlerFunc[T]` | `func(Context[T]) error` — adapts a function to `ActionHandler[T]` |
 | `Hook[T]` | `func(Context[T]) error` — lifecycle callback |

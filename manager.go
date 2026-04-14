@@ -66,14 +66,14 @@ func (mgr *Manager[T]) Create(ctx context.Context, key string, opts ...Option[T]
 	m := New(key, mgr.graph, opts...)
 
 	if hook := mgr.graph.OnMachineEnter(); hook != nil {
-		if err := hook(m.BuildContext(ctx)); err != nil {
+		if err := hook(m.BuildContext(ctx, nil)); err != nil {
 			return nil, err
 		}
 	}
 
 	startNode := mgr.graph.node(NodeStart)
 	for _, hook := range startNode.OnEnter {
-		if err := hook(m.BuildContext(ctx)); err != nil {
+		if err := hook(m.BuildContext(ctx, nil)); err != nil {
 			return nil, err
 		}
 	}

@@ -102,7 +102,7 @@ func buildOrderGraph(t *testing.T) *Graph[testMeta] {
 func transit(t *testing.T, m *Machine[testMeta], ctx context.Context, targets ...NodeID) {
 	t.Helper()
 	for _, target := range targets {
-		if err := m.TransitTo(ctx, target); err != nil {
+		if err := m.TransitTo(ctx, target, nil); err != nil {
 			t.Fatalf("transit to %s: %v", target, err)
 		}
 	}
@@ -254,14 +254,14 @@ func TestGroupExpansionHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := m.TransitTo(ctx, "a"); err != nil {
+	if err := m.TransitTo(ctx, "a", nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(enterOrder) != 2 || enterOrder[0] != "group" || enterOrder[1] != "node" {
 		t.Fatalf("expected enter order [group node], got %v", enterOrder)
 	}
 
-	if err := m.TransitTo(ctx, NodeEnd); err != nil {
+	if err := m.TransitTo(ctx, NodeEnd, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(exitOrder) != 2 || exitOrder[0] != "node" || exitOrder[1] != "group" {
@@ -306,7 +306,7 @@ func TestTransitToInvalidTarget(t *testing.T) {
 	m, _ := mgr.Create(ctx, "order-1")
 	transit(t, m, ctx, "pending")
 
-	err := m.TransitTo(ctx, "shipped")
+	err := m.TransitTo(ctx, "shipped", nil)
 	if !errors.Is(err, ErrNoTransition) {
 		t.Fatalf("expected ErrNoTransition, got %v", err)
 	}
@@ -322,7 +322,7 @@ func TestTransitToSameTargetFails(t *testing.T) {
 	m, _ := mgr.Create(ctx, "order-1")
 	transit(t, m, ctx, "pending", "paid")
 
-	err := m.TransitTo(ctx, "paid")
+	err := m.TransitTo(ctx, "paid", nil)
 	if !errors.Is(err, ErrNoTransition) {
 		t.Fatalf("expected ErrNoTransition, got %v", err)
 	}
@@ -335,7 +335,7 @@ func TestTransitToAfterCompletion(t *testing.T) {
 	m, _ := mgr.Create(ctx, "order-1")
 	transit(t, m, ctx, "pending", "paid", "shipped", NodeEnd)
 
-	err := m.TransitTo(ctx, "pending")
+	err := m.TransitTo(ctx, "pending", nil)
 	if !errors.Is(err, ErrMachineNotRunning) {
 		t.Fatalf("expected ErrMachineNotRunning, got %v", err)
 	}
@@ -348,7 +348,7 @@ func TestTransitToWithSelfActions(t *testing.T) {
 	m, _ := mgr.Create(ctx, "order-1")
 	transit(t, m, ctx, "pending", "paid")
 
-	if err := m.TransitTo(ctx, "shipped", "audit", "retry"); err != nil {
+	if err := m.TransitTo(ctx, "shipped", nil, "audit", "retry"); err != nil {
 		t.Fatal(err)
 	}
 	if m.CurrentNode() != "shipped" {
@@ -363,7 +363,7 @@ func TestTransitToWithInvalidSelfActionIndex(t *testing.T) {
 	m, _ := mgr.Create(ctx, "order-1")
 	transit(t, m, ctx, "pending", "paid")
 
-	err := m.TransitTo(ctx, "shipped", "nonexistent")
+	err := m.TransitTo(ctx, "shipped", nil, "nonexistent")
 	if !errors.Is(err, ErrSelfActionNotFound) {
 		t.Fatalf("expected ErrSelfActionNotFound, got %v", err)
 	}
@@ -380,7 +380,7 @@ func TestTransitToWithTransitionIndexAsSelfAction(t *testing.T) {
 	transit(t, m, ctx, "pending", "paid")
 
 	// "shipped" is a transition target, not a self-action name — must return ErrSelfActionNotFound
-	err := m.TransitTo(ctx, "shipped", "shipped")
+	err := m.TransitTo(ctx, "shipped", nil, "shipped")
 	if !errors.Is(err, ErrSelfActionNotFound) {
 		t.Fatalf("expected ErrSelfActionNotFound, got %v", err)
 	}
@@ -395,7 +395,7 @@ func TestRunSelf(t *testing.T) {
 	m, _ := mgr.Create(ctx, "order-1")
 	transit(t, m, ctx, "pending", "paid")
 
-	if err := m.RunSelf(ctx, "audit"); err != nil {
+	if err := m.RunSelf(ctx, "audit", nil); err != nil {
 		t.Fatal(err)
 	}
 	if m.CurrentNode() != "paid" {
@@ -410,7 +410,7 @@ func TestRunSelfOnTransitionIndex(t *testing.T) {
 	m, _ := mgr.Create(ctx, "order-1")
 	transit(t, m, ctx, "pending", "paid")
 
-	err := m.RunSelf(ctx, "nonexistent")
+	err := m.RunSelf(ctx, "nonexistent", nil)
 	if !errors.Is(err, ErrSelfActionNotFound) {
 		t.Fatalf("expected ErrSelfActionNotFound, got %v", err)
 	}
@@ -422,7 +422,7 @@ func TestRunSelfInvalidIndex(t *testing.T) {
 	mgr := NewManager(g)
 	m, _ := mgr.Create(ctx, "order-1")
 
-	err := m.RunSelf(ctx, "nonexistent")
+	err := m.RunSelf(ctx, "nonexistent", nil)
 	if !errors.Is(err, ErrSelfActionNotFound) {
 		t.Fatalf("expected ErrSelfActionNotFound, got %v", err)
 	}
@@ -435,7 +435,7 @@ func TestRunSelfNotRunning(t *testing.T) {
 	m, _ := mgr.Create(ctx, "order-1")
 	transit(t, m, ctx, "pending", "paid", "shipped", NodeEnd)
 
-	err := m.RunSelf(ctx, "audit")
+	err := m.RunSelf(ctx, "audit", nil)
 	if !errors.Is(err, ErrMachineNotRunning) {
 		t.Fatalf("expected ErrMachineNotRunning, got %v", err)
 	}
@@ -491,7 +491,7 @@ func TestNonForceCancel(t *testing.T) {
 		t.Fatal("expected still running after non-force cancel")
 	}
 
-	err := m.TransitTo(ctx, "pending")
+	err := m.TransitTo(ctx, "pending", nil)
 	if !errors.Is(err, ErrCancelPending) {
 		t.Fatalf("expected ErrCancelPending, got %v", err)
 	}
@@ -552,7 +552,7 @@ func TestForceStateClearsCancelPending(t *testing.T) {
 	m.Cancel(ctx, false)
 
 	m.ForceState(ctx, "paid")
-	if err := m.TransitTo(ctx, "shipped"); err != nil {
+	if err := m.TransitTo(ctx, "shipped", nil); err != nil {
 		t.Fatalf("expected no error after ForceState cleared cancelPending, got %v", err)
 	}
 }
@@ -701,7 +701,7 @@ func TestOnMachineEnterAndExit(t *testing.T) {
 		t.Fatal("OnMachineEnter should be called during Create")
 	}
 
-	m.TransitTo(ctx, NodeEnd)
+	m.TransitTo(ctx, NodeEnd, nil)
 
 	if !exitCalled {
 		t.Fatal("OnMachineExit should be called when reaching end")
@@ -766,7 +766,7 @@ func TestPersistenceBasic(t *testing.T) {
 		t.Fatalf("expected %s in store, got %s", NodeStart, snap.CurrentNode)
 	}
 
-	m.TransitTo(ctx, "pending")
+	m.TransitTo(ctx, "pending", nil)
 	snap, _ = store.Load(ctx, "order-1")
 	if snap.CurrentNode != "pending" {
 		t.Fatalf("expected pending in store, got %s", snap.CurrentNode)
@@ -845,7 +845,7 @@ func TestRecover(t *testing.T) {
 		t.Fatalf("expected paid, got %s", m.CurrentNode())
 	}
 
-	if err := m.TransitTo(ctx, "shipped"); err != nil {
+	if err := m.TransitTo(ctx, "shipped", nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -879,7 +879,7 @@ func TestRecoverSkipsExisting(t *testing.T) {
 
 	mgr := NewManager(g, WithStore(store))
 	m, _ := mgr.Create(ctx, "order-1")
-	m.TransitTo(ctx, "pending")
+	m.TransitTo(ctx, "pending", nil)
 
 	store.Save(ctx, "order-1", Snapshot[testMeta]{
 		MachineID:   "order-1",
@@ -914,7 +914,7 @@ func TestRecoverWithCancelPending(t *testing.T) {
 		t.Fatal("expected order-1 recovered")
 	}
 
-	err := m.TransitTo(ctx, "shipped")
+	err := m.TransitTo(ctx, "shipped", nil)
 	if !errors.Is(err, ErrCancelPending) {
 		t.Fatalf("expected ErrCancelPending, got %v", err)
 	}
@@ -939,7 +939,7 @@ func TestMetadata(t *testing.T) {
 
 	mgr := NewManager(g)
 	m, _ := mgr.Create(ctx, "test", WithMetadata(testMeta{OrderID: "123"}))
-	m.TransitTo(ctx, NodeEnd)
+	m.TransitTo(ctx, NodeEnd, nil)
 
 	if !called {
 		t.Fatal("handler should have been called")
@@ -961,7 +961,7 @@ func TestTransitionHandlerError(t *testing.T) {
 	mgr := NewManager(g)
 	m, _ := mgr.Create(ctx, "test")
 
-	err := m.TransitTo(ctx, NodeEnd)
+	err := m.TransitTo(ctx, NodeEnd, nil)
 	if err == nil || err.Error() != "handler error" {
 		t.Fatalf("expected handler error, got %v", err)
 	}
@@ -982,7 +982,7 @@ func TestOnExitHookError(t *testing.T) {
 	mgr := NewManager(g)
 	m, _ := mgr.Create(ctx, "test")
 
-	err := m.TransitTo(ctx, NodeEnd)
+	err := m.TransitTo(ctx, NodeEnd, nil)
 	if err == nil || err.Error() != "exit error" {
 		t.Fatalf("expected exit error, got %v", err)
 	}
@@ -1006,7 +1006,7 @@ func TestOnEnterHookErrorPostCommit(t *testing.T) {
 	mgr := NewManager(g)
 	m, _ := mgr.Create(ctx, "test")
 
-	err := m.TransitTo(ctx, "middle")
+	err := m.TransitTo(ctx, "middle", nil)
 	if err == nil || !errors.Is(err, ErrOnEnterFailed) {
 		t.Fatalf("expected ErrOnEnterFailed, got %v", err)
 	}
@@ -1046,7 +1046,7 @@ func TestOnMachineExitFailureOnCompletion(t *testing.T) {
 	mgr := NewManager(g)
 	m, _ := mgr.Create(ctx, "test")
 
-	err := m.TransitTo(ctx, NodeEnd)
+	err := m.TransitTo(ctx, NodeEnd, nil)
 	if !errors.Is(err, ErrOnMachineExitFailed) {
 		t.Fatalf("expected ErrOnMachineExitFailed, got %v", err)
 	}
@@ -1093,7 +1093,7 @@ func TestOnMachineExitFailureOnCancelPending(t *testing.T) {
 	m, _ := mgr.Create(ctx, "test")
 	m.Cancel(ctx, false)
 
-	err := m.TransitTo(ctx, NodeEnd)
+	err := m.TransitTo(ctx, NodeEnd, nil)
 	if !errors.Is(err, ErrOnMachineExitFailed) {
 		t.Fatalf("expected ErrOnMachineExitFailed, got %v", err)
 	}
@@ -1115,7 +1115,7 @@ func TestStoreFailureWrapped(t *testing.T) {
 		return errors.New("store down")
 	})
 
-	err := m.TransitTo(ctx, NodeEnd)
+	err := m.TransitTo(ctx, NodeEnd, nil)
 	if !errors.Is(err, ErrStoreFailure) {
 		t.Fatalf("expected ErrStoreFailure, got %v", err)
 	}
@@ -1133,7 +1133,7 @@ func TestSnapshotMetadataValueCopy(t *testing.T) {
 	snap := m.Snapshot()
 
 	snap.Metadata.OrderID = "mutated"
-	smCtx := m.BuildContext(ctx)
+	smCtx := m.BuildContext(ctx, nil)
 	if smCtx.Metadata.OrderID != "original" {
 		t.Fatalf("expected original, got %v", smCtx.Metadata.OrderID)
 	}
@@ -1156,7 +1156,7 @@ func TestFromSnapshotMetadataValueCopy(t *testing.T) {
 	m := FromSnapshot(g, snap)
 
 	snap.Metadata.OrderID = "mutated"
-	smCtx := m.BuildContext(ctx)
+	smCtx := m.BuildContext(ctx, nil)
 	if smCtx.Metadata.OrderID != "original" {
 		t.Fatalf("expected original, got %v", smCtx.Metadata.OrderID)
 	}
@@ -1208,7 +1208,7 @@ func TestContextEmbedsGoContext(t *testing.T) {
 	type ctxKey string
 	goCtx := context.WithValue(ctx, ctxKey("k"), "v")
 	m := New("test", g)
-	m.TransitTo(goCtx, NodeEnd)
+	m.TransitTo(goCtx, NodeEnd, nil)
 
 	if receivedCtx.Value(ctxKey("k")) != "v" {
 		t.Fatal("expected Go context value to propagate through Context")
@@ -1357,7 +1357,7 @@ func TestChaos_RapidFireInvalidCalls(t *testing.T) {
 
 	unreachable := []NodeID{"shipped", NodeEnd, "processing", "failed", "approved", "nonexistent"}
 	for _, target := range unreachable {
-		err := m.TransitTo(ctx, target)
+		err := m.TransitTo(ctx, target, nil)
 		if !errors.Is(err, ErrNoTransition) {
 			t.Fatalf("expected ErrNoTransition for %s, got %v", target, err)
 		}
@@ -1366,17 +1366,17 @@ func TestChaos_RapidFireInvalidCalls(t *testing.T) {
 		t.Fatalf("state should still be init, got %s", m.CurrentNode())
 	}
 
-	m.TransitTo(ctx, "reviewing")
+	m.TransitTo(ctx, "reviewing", nil)
 
 	for i := 0; i < 5; i++ {
-		err := m.TransitTo(ctx, "reviewing")
+		err := m.TransitTo(ctx, "reviewing", nil)
 		if !errors.Is(err, ErrNoTransition) {
 			t.Fatalf("repeat transit attempt %d: expected ErrNoTransition, got %v", i, err)
 		}
 	}
 
 	for _, name := range []string{"nonexistent", "invalid", "fake", "gone"} {
-		err := m.RunSelf(ctx, name)
+		err := m.RunSelf(ctx, name, nil)
 		if !errors.Is(err, ErrSelfActionNotFound) {
 			t.Fatalf("expected ErrSelfActionNotFound for name=%s, got %v", name, err)
 		}
@@ -1394,7 +1394,7 @@ func TestChaos_HandlerCrashAndRecovery(t *testing.T) {
 
 	hooks.fail("processing>shipping", errors.New("payment gateway timeout"))
 
-	err := m.TransitTo(ctx, "shipping")
+	err := m.TransitTo(ctx, "shipping", nil)
 	if err == nil || err.Error() != "payment gateway timeout" {
 		t.Fatalf("expected gateway error, got %v", err)
 	}
@@ -1403,13 +1403,13 @@ func TestChaos_HandlerCrashAndRecovery(t *testing.T) {
 	}
 
 	hooks.fail("processing>shipping", errors.New("connection reset"))
-	err = m.TransitTo(ctx, "shipping")
+	err = m.TransitTo(ctx, "shipping", nil)
 	if err == nil || err.Error() != "connection reset" {
 		t.Fatalf("expected connection reset, got %v", err)
 	}
 
 	hooks.unfail("processing>shipping")
-	if err := m.TransitTo(ctx, "shipping"); err != nil {
+	if err := m.TransitTo(ctx, "shipping", nil); err != nil {
 		t.Fatalf("expected success after fix, got %v", err)
 	}
 	if m.CurrentNode() != "shipping" {
@@ -1432,7 +1432,7 @@ func TestChaos_HookCrashPreAndPostCommit(t *testing.T) {
 
 	hooks.fail("exit:reviewing", errors.New("audit log unavailable"))
 
-	err := m.TransitTo(ctx, "approved")
+	err := m.TransitTo(ctx, "approved", nil)
 	if err == nil || err.Error() != "audit log unavailable" {
 		t.Fatalf("expected audit log error, got %v", err)
 	}
@@ -1443,7 +1443,7 @@ func TestChaos_HookCrashPreAndPostCommit(t *testing.T) {
 	hooks.unfail("exit:reviewing")
 	hooks.fail("enter:approved", errors.New("notification service down"))
 
-	err = m.TransitTo(ctx, "approved")
+	err = m.TransitTo(ctx, "approved", nil)
 	if !errors.Is(err, ErrOnEnterFailed) {
 		t.Fatalf("expected ErrOnEnterFailed, got %v", err)
 	}
@@ -1452,7 +1452,7 @@ func TestChaos_HookCrashPreAndPostCommit(t *testing.T) {
 	}
 
 	hooks.unfail("enter:approved")
-	if err := m.TransitTo(ctx, "processing"); err != nil {
+	if err := m.TransitTo(ctx, "processing", nil); err != nil {
 		t.Fatalf("should continue after post-commit error, got %v", err)
 	}
 }
@@ -1467,17 +1467,17 @@ func TestChaos_MachineExitCrashOnCompletion(t *testing.T) {
 
 	hooks.fail("machine:exit", errors.New("cleanup service exploded"))
 
-	err := m.TransitTo(ctx, NodeEnd)
+	err := m.TransitTo(ctx, NodeEnd, nil)
 	if !errors.Is(err, ErrOnMachineExitFailed) {
 		t.Fatalf("expected ErrOnMachineExitFailed, got %v", err)
 	}
 	if m.State() != MachineCompleted {
 		t.Fatal("should be Completed despite OnMachineExit failure")
 	}
-	if err := m.TransitTo(ctx, "init"); !errors.Is(err, ErrMachineNotRunning) {
+	if err := m.TransitTo(ctx, "init", nil); !errors.Is(err, ErrMachineNotRunning) {
 		t.Fatalf("expected ErrMachineNotRunning, got %v", err)
 	}
-	if err := m.RunSelf(ctx, "audit"); !errors.Is(err, ErrMachineNotRunning) {
+	if err := m.RunSelf(ctx, "audit", nil); !errors.Is(err, ErrMachineNotRunning) {
 		t.Fatalf("expected ErrMachineNotRunning on RunSelf, got %v", err)
 	}
 	if err := m.Cancel(ctx, true); !errors.Is(err, ErrMachineNotRunning) {
@@ -1494,10 +1494,10 @@ func TestChaos_StoreCrashMidTransit(t *testing.T) {
 	mgr := NewManager(g, WithStore[testMeta](store))
 	m, _ := mgr.Create(ctx, "chaos-5") // save #1
 	transit(t, m, ctx, "init")         // save #2
-	m.TransitTo(ctx, "reviewing")      // save #3
-	m.TransitTo(ctx, "approved")       // save #4 — last successful
+	m.TransitTo(ctx, "reviewing", nil) // save #3
+	m.TransitTo(ctx, "approved", nil)  // save #4 — last successful
 
-	err := m.TransitTo(ctx, "processing")
+	err := m.TransitTo(ctx, "processing", nil)
 	if !errors.Is(err, ErrStoreFailure) {
 		t.Fatalf("expected ErrStoreFailure, got %v", err)
 	}
@@ -1558,7 +1558,7 @@ func TestChaos_ForceStateLeapfrogAndResume(t *testing.T) {
 	}
 
 	hooks.reset()
-	if err := m.TransitTo(ctx, NodeEnd); err != nil {
+	if err := m.TransitTo(ctx, NodeEnd, nil); err != nil {
 		t.Fatal(err)
 	}
 	if m.State() != MachineCompleted {
@@ -1637,7 +1637,7 @@ func TestChaos_CancelPendingInterruptedByForceState(t *testing.T) {
 	m.Cancel(ctx, false)
 
 	m.ForceState(ctx, "processing")
-	if err := m.TransitTo(ctx, "shipping"); err != nil {
+	if err := m.TransitTo(ctx, "shipping", nil); err != nil {
 		t.Fatalf("expected normal transit, got %v", err)
 	}
 
@@ -1662,28 +1662,28 @@ func TestChaos_ConcurrentHammering(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			errs[idx] = m.TransitTo(ctx, "approved")
+			errs[idx] = m.TransitTo(ctx, "approved", nil)
 		}(i)
 	}
 	for i := 30; i < 60; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			errs[idx] = m.RunSelf(ctx, "audit")
+			errs[idx] = m.RunSelf(ctx, "audit", nil)
 		}(i)
 	}
 	for i := 60; i < 90; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			errs[idx] = m.RunSelf(ctx, "poll")
+			errs[idx] = m.RunSelf(ctx, "poll", nil)
 		}(i)
 	}
 	for i := 90; i < 100; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			errs[idx] = m.TransitTo(ctx, "rejected")
+			errs[idx] = m.TransitTo(ctx, "rejected", nil)
 		}(i)
 	}
 
@@ -1716,13 +1716,13 @@ func TestChaos_MultipleMachinesInterleavedErrors(t *testing.T) {
 	transit(t, m1, ctx, "init", "reviewing", "approved", "processing")
 
 	m2, _ := mgr.Create(ctx, "order-B")
-	m2.TransitTo(ctx, "init")
-	m2.TransitTo(ctx, "reviewing")
+	m2.TransitTo(ctx, "init", nil)
+	m2.TransitTo(ctx, "reviewing", nil)
 	mgr.Cancel(ctx, "order-B", true)
 
 	m3, _ := mgr.Create(ctx, "order-C")
-	m3.TransitTo(ctx, "init")
-	m3.TransitTo(ctx, "reviewing")
+	m3.TransitTo(ctx, "init", nil)
+	m3.TransitTo(ctx, "reviewing", nil)
 	m3.Cancel(ctx, false)
 
 	_, ok := mgr.Get("order-B")
@@ -1730,7 +1730,7 @@ func TestChaos_MultipleMachinesInterleavedErrors(t *testing.T) {
 		t.Fatal("order-B should be removed after force cancel")
 	}
 
-	err := m3.TransitTo(ctx, "approved")
+	err := m3.TransitTo(ctx, "approved", nil)
 	if !errors.Is(err, ErrCancelPending) {
 		t.Fatalf("expected ErrCancelPending for order-C, got %v", err)
 	}
@@ -1740,7 +1740,7 @@ func TestChaos_MultipleMachinesInterleavedErrors(t *testing.T) {
 	}
 
 	hooks.fail("processing>failed", errors.New("crash"))
-	err = m1.TransitTo(ctx, "failed")
+	err = m1.TransitTo(ctx, "failed", nil)
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -1771,17 +1771,17 @@ func TestChaos_FailLoopForceRecoverComplete(t *testing.T) {
 	m, _ := mgr.Create(ctx, "chaos-11")
 	transit(t, m, ctx, "init", "reviewing", "approved", "processing")
 
-	m.TransitTo(ctx, "failed")
+	m.TransitTo(ctx, "failed", nil)
 	if m.CurrentNode() != "failed" {
 		t.Fatal("expected failed")
 	}
 
-	m.RunSelf(ctx, "log")
-	m.RunSelf(ctx, "retry-prep")
+	m.RunSelf(ctx, "log", nil)
+	m.RunSelf(ctx, "retry-prep", nil)
 
 	hooks.fail("failed>shipping", errors.New("shipping API down"))
 	for i := 0; i < 3; i++ {
-		err := m.TransitTo(ctx, "shipping")
+		err := m.TransitTo(ctx, "shipping", nil)
 		if err == nil {
 			t.Fatal("expected error")
 		}
@@ -1793,7 +1793,7 @@ func TestChaos_FailLoopForceRecoverComplete(t *testing.T) {
 	m.ForceState(ctx, "shipping")
 	hooks.unfail("failed>shipping")
 
-	if err := m.TransitTo(ctx, NodeEnd); err != nil {
+	if err := m.TransitTo(ctx, NodeEnd, nil); err != nil {
 		t.Fatal(err)
 	}
 	if m.State() != MachineCompleted {
@@ -1853,7 +1853,7 @@ func TestChaos_RecoverStaleSnapshotsThenComplete(t *testing.T) {
 	if !ok {
 		t.Fatal("stale-2 should be recovered")
 	}
-	err := m2.TransitTo(ctx, "shipping")
+	err := m2.TransitTo(ctx, "shipping", nil)
 	if !errors.Is(err, ErrCancelPending) {
 		t.Fatalf("expected ErrCancelPending for stale-2, got %v", err)
 	}
@@ -1876,7 +1876,7 @@ func TestChaos_SelfActionFailureMidTransitTo(t *testing.T) {
 	transit(t, m, ctx, "init", "reviewing", "approved", "processing")
 
 	hooks.reset()
-	if err := m.TransitTo(ctx, "shipping", "log"); err != nil {
+	if err := m.TransitTo(ctx, "shipping", nil, "log"); err != nil {
 		t.Fatal(err)
 	}
 	trace := hooks.getTrace()
@@ -1888,7 +1888,7 @@ func TestChaos_SelfActionFailureMidTransitTo(t *testing.T) {
 	hooks.reset()
 
 	hooks.fail("fulfillment:log", errors.New("logging service crashed"))
-	err := m.TransitTo(ctx, "shipping", "log")
+	err := m.TransitTo(ctx, "shipping", nil, "log")
 	if err == nil || err.Error() != "logging service crashed" {
 		t.Fatalf("expected logging crash, got %v", err)
 	}
@@ -1897,7 +1897,7 @@ func TestChaos_SelfActionFailureMidTransitTo(t *testing.T) {
 	}
 
 	hooks.unfail("fulfillment:log")
-	err = m.TransitTo(ctx, "shipping", "nonexistent")
+	err = m.TransitTo(ctx, "shipping", nil, "nonexistent")
 	if !errors.Is(err, ErrSelfActionNotFound) {
 		t.Fatalf("expected ErrSelfActionNotFound for unknown self-action name, got %v", err)
 	}
@@ -1913,25 +1913,25 @@ func TestChaos_FullLifecycleTorture(t *testing.T) {
 	transit(t, m, ctx, "init", "reviewing", "approved", "processing")
 
 	hooks.fail("processing>shipping", errors.New("timeout"))
-	m.TransitTo(ctx, "shipping")
-	m.TransitTo(ctx, "shipping")
+	m.TransitTo(ctx, "shipping", nil)
+	m.TransitTo(ctx, "shipping", nil)
 	hooks.unfail("processing>shipping")
 
-	m.TransitTo(ctx, "failed")
+	m.TransitTo(ctx, "failed", nil)
 
 	m.ForceState(ctx, "init")
 	if m.State() != MachineRunning {
 		t.Fatal("should be running after ForceState to init")
 	}
 
-	m.TransitTo(ctx, "rejected")
+	m.TransitTo(ctx, "rejected", nil)
 
 	m.Cancel(ctx, false)
 
 	m.ForceState(ctx, "shipping")
 
 	hooks.reset()
-	if err := m.TransitTo(ctx, NodeEnd); err != nil {
+	if err := m.TransitTo(ctx, NodeEnd, nil); err != nil {
 		t.Fatalf("expected clean completion, got %v", err)
 	}
 	if m.State() != MachineCompleted {

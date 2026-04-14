@@ -93,18 +93,20 @@ func (m *Machine[T]) Snapshot() Snapshot[T] {
 }
 
 // BuildContext builds an execution Context from current machine state.
-func (m *Machine[T]) BuildContext(ctx context.Context) Context[T] {
+func (m *Machine[T]) BuildContext(ctx context.Context, event any) Context[T] {
 	return Context[T]{
 		Context:     ctx,
 		MachineID:   m.id,
 		CurrentNode: m.current,
 		State:       m.state,
 		Metadata:    m.metadata,
+		Event:       event,
 	}
 }
 
 // TransitTo drives the machine to transit to the target node.
-func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, selfActions ...string) error {
+// event is per-call transient data available to all handlers and hooks via ctx.Event; pass nil if unused.
+func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, event any, selfActions ...string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -114,7 +116,7 @@ func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, selfActions .
 
 	if m.cancelPending {
 		m.state = MachineCancelled
-		smCtx := m.BuildContext(ctx)
+		smCtx := m.BuildContext(ctx, event)
 		var postErr error
 		if m.graph.OnMachineExit() != nil {
 			if err := m.graph.OnMachineExit()(smCtx); err != nil {
@@ -146,7 +148,7 @@ func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, selfActions .
 		return ErrNoTransition
 	}
 
-	smCtx := m.BuildContext(ctx)
+	smCtx := m.BuildContext(ctx, event)
 
 	// Execute named self-actions
 	for _, name := range selfActions {
@@ -205,7 +207,8 @@ func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, selfActions .
 }
 
 // RunSelf executes the named self-action on the current node.
-func (m *Machine[T]) RunSelf(ctx context.Context, name string) error {
+// event is per-call transient data available to the handler via ctx.Event; pass nil if unused.
+func (m *Machine[T]) RunSelf(ctx context.Context, name string, event any) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -219,7 +222,7 @@ func (m *Machine[T]) RunSelf(ctx context.Context, name string) error {
 		return fmt.Errorf("%w: %s", ErrSelfActionNotFound, name)
 	}
 
-	smCtx := m.BuildContext(ctx)
+	smCtx := m.BuildContext(ctx, event)
 	return handler.Execute(smCtx)
 }
 
@@ -234,7 +237,7 @@ func (m *Machine[T]) Cancel(ctx context.Context, force bool) error {
 
 	if force {
 		m.state = MachineCancelled
-		smCtx := m.BuildContext(ctx)
+		smCtx := m.BuildContext(ctx, nil)
 		var postErr error
 		if m.graph.OnMachineExit() != nil {
 			if err := m.graph.OnMachineExit()(smCtx); err != nil {

@@ -29,6 +29,7 @@ type Context[T any] struct {
 	CurrentNode NodeID
 	State       MachineState
 	Metadata    T
+	Event       any // per-call transient data; not persisted
 }
 
 // ActionHandler is the interface for action execution logic.

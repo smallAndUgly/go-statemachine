@@ -77,9 +77,9 @@ func main() {
 		log.Fatal(err)
 	}
 
-	m.TransitTo(ctx, "pending")
-	m.TransitTo(ctx, "paid")
-	m.TransitTo(ctx, "shipped")
-	m.TransitTo(ctx, sm.NodeEnd)
+	m.TransitTo(ctx, "pending", nil)
+	m.TransitTo(ctx, "paid", nil)
+	m.TransitTo(ctx, "shipped", nil)
+	m.TransitTo(ctx, sm.NodeEnd, nil)
 	log.Println("order-001 state:", m.State())
 }
