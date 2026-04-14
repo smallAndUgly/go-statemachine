@@ -1,0 +1,152 @@
+package statemachine
+
+import (
+	"context"
+	"sync"
+)
+
+// ManagerOption configures a Manager.
+type ManagerOption[T any] func(*Manager[T])
+
+// WithStore enables persistence with the given Store backend.
+func WithStore[T any](s Store[T]) ManagerOption[T] {
+	return func(mgr *Manager[T]) {
+		mgr.store = s
+	}
+}
+
+// Manager manages multiple Machine instances by key, with optional persistence.
+type Manager[T any] struct {
+	graph    *Graph[T]
+	machines map[string]*Machine[T]
+	store    Store[T]
+	mu       sync.RWMutex
+}
+
+// NewManager creates a Manager bound to the given Graph.
+func NewManager[T any](g *Graph[T], opts ...ManagerOption[T]) *Manager[T] {
+	mgr := &Manager[T]{
+		graph:    g,
+		machines: make(map[string]*Machine[T]),
+	}
+	for _, opt := range opts {
+		opt(mgr)
+	}
+	return mgr
+}
+
+// persistCallback builds the onPersist closure for a machine with the given key.
+func (mgr *Manager[T]) persistCallback(key string) func(context.Context, Snapshot[T]) error {
+	return func(ctx context.Context, s Snapshot[T]) error {
+		if s.State == MachineCompleted || s.State == MachineCancelled {
+			mgr.mu.Lock()
+			delete(mgr.machines, key)
+			mgr.mu.Unlock()
+			if mgr.store != nil {
+				return mgr.store.Delete(ctx, key)
+			}
+			return nil
+		}
+		if mgr.store != nil {
+			return mgr.store.Save(ctx, key, s)
+		}
+		return nil
+	}
+}
+
+// Create creates a new Machine instance with the given key.
+func (mgr *Manager[T]) Create(ctx context.Context, key string, opts ...Option[T]) (*Machine[T], error) {
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+
+	if _, exists := mgr.machines[key]; exists {
+		return nil, ErrMachineExists
+	}
+
+	m := New(key, mgr.graph, opts...)
+
+	if hook := mgr.graph.OnMachineEnter(); hook != nil {
+		if err := hook(m.BuildContext(ctx)); err != nil {
+			return nil, err
+		}
+	}
+
+	startNode := mgr.graph.node(NodeStart)
+	for _, hook := range startNode.OnEnter {
+		if err := hook(m.BuildContext(ctx)); err != nil {
+			return nil, err
+		}
+	}
+
+	m.SetOnPersist(mgr.persistCallback(key))
+
+	if mgr.store != nil {
+		if err := mgr.store.Save(ctx, key, m.Snapshot()); err != nil {
+			return nil, err
+		}
+	}
+
+	mgr.machines[key] = m
+	return m, nil
+}
+
+// Get retrieves a Machine by key.
+func (mgr *Manager[T]) Get(key string) (*Machine[T], bool) {
+	mgr.mu.RLock()
+	defer mgr.mu.RUnlock()
+	m, exists := mgr.machines[key]
+	return m, exists
+}
+
+// Cancel cancels the Machine identified by key.
+func (mgr *Manager[T]) Cancel(ctx context.Context, key string, force bool) error {
+	mgr.mu.RLock()
+	m, exists := mgr.machines[key]
+	mgr.mu.RUnlock()
+
+	if !exists {
+		return ErrMachineNotFound
+	}
+	return m.Cancel(ctx, force)
+}
+
+// ForceState forces the Machine to a specific node, bypassing graph rules.
+func (mgr *Manager[T]) ForceState(ctx context.Context, key string, targetNode NodeID) error {
+	mgr.mu.RLock()
+	m, exists := mgr.machines[key]
+	mgr.mu.RUnlock()
+
+	if !exists {
+		return ErrMachineNotFound
+	}
+	return m.ForceState(ctx, targetNode)
+}
+
+// Recover restores all incomplete Machine instances from the Store.
+func (mgr *Manager[T]) Recover(ctx context.Context) error {
+	if mgr.store == nil {
+		return nil
+	}
+
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+
+	snapshots, err := mgr.store.ListAll(ctx)
+	if err != nil {
+		return err
+	}
+
+	for key, snap := range snapshots {
+		if _, exists := mgr.machines[key]; exists {
+			continue
+		}
+		if mgr.graph.node(snap.CurrentNode) == nil {
+			continue
+		}
+		m := FromSnapshot(mgr.graph, snap)
+		m.SetOnPersist(mgr.persistCallback(key))
+		mgr.machines[key] = m
+	}
+
+	return nil
+}
