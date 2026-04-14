@@ -1,0 +1,721 @@
+# go-statemachine
+
+一个轻量级、基于泛型、编译期验证、有向图状态机引擎，为 Go 设计。
+
+[![Go Reference](https://pkg.go.dev/badge/github.com/smallAndUgly/go-statemachine.svg)](https://pkg.go.dev/github.com/smallAndUgly/go-statemachine)
+[![Go Report Card](https://goreportcard.com/badge/github.com/smallAndUgly/go-statemachine)](https://goreportcard.com/report/github.com/smallAndUgly/go-statemachine)
+
+[English](./README.md) · 简体中文
+
+---
+
+## 特性
+
+- **泛型全链路类型安全** — `Context[T]`、`Machine[T]`、`Store[T]` 编译期类型安全，零类型断言。
+- **系统定义的起点/终点** — `NodeStart`（`__start__`）和 `NodeEnd`（`__end__`）为系统常量，无需配置。
+- **context.Context 集成** — 所有运行时方法以 `context.Context` 作为第一个参数。`Context[T]` 内嵌 `context.Context`，支持取消、超时和值传递。
+- **编译期图验证** — BFS 可达性检查确保每个节点从 `NodeStart` 可达且能到达 `NodeEnd`。
+- **不可变图** — 构建后不可修改，所有机器实例安全共享。
+- **节点分组** — 将节点编入组以共享生命周期钩子和自操作。构建期展开，运行时零开销。
+- **事务语义** — 预提交阶段失败即中止，不改变状态。后提交阶段不回滚。
+- **可插拔持久化** — 实现 `Store[T]` 接口即可持久化快照。Manager 在重启时自动恢复。
+- **Manager** — 通过 key 管理多个机器实例，内置并发安全。
+- **强制操作** — `ForceState` 绕过图规则用于运维场景。`Cancel` 支持优雅和立即两种模式。
+
+---
+
+## 安装
+
+```bash
+go get github.com/smallAndUgly/go-statemachine
+```
+
+需要 **Go 1.23+**。
+
+---
+
+## 快速开始
+
+```go
+package main
+
+import (
+    "context"
+    sm "github.com/smallAndUgly/go-statemachine"
+    "log"
+)
+
+type OrderMeta struct {
+    OrderID string
+    Amount  float64
+}
+
+func main() {
+    ctx := context.Background()
+
+    b := sm.NewBuilder[OrderMeta]()
+
+    b.Node(sm.NodeStart, func(n *sm.NodeBuilder[OrderMeta]) {
+        n.Transition("pending", sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+            log.Println("订单已创建")
+            return nil
+        }))
+    })
+
+    b.Node("pending", func(n *sm.NodeBuilder[OrderMeta]) {
+        n.Transition("paid", sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+            log.Printf("处理支付: order=%s", ctx.Metadata.OrderID)
+            return nil
+        }))
+    })
+
+    b.Node("paid", func(n *sm.NodeBuilder[OrderMeta]) {
+        n.Transition(sm.NodeEnd, sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+            log.Println("订单已完成")
+            return nil
+        }))
+    })
+
+    graph, err := b.Build()
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    mgr := sm.NewManager(graph)
+    m, _ := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{
+        OrderID: "ORD-12345",
+        Amount:  99.90,
+    }))
+
+    m.TransitTo(ctx, "pending")
+    m.TransitTo(ctx, "paid")
+    m.TransitTo(ctx, sm.NodeEnd)
+
+    log.Println(m.IsCompleted()) // true
+}
+```
+
+---
+
+## 核心概念
+
+### 图（Graph）
+
+编译期构建的不可变有向图。一个 `Graph[T]` 被所有 `Machine[T]` 实例共享。
+
+- **系统起点**：`NodeStart`（`__start__`）— 必须声明并配置 Transition
+- **系统终点**：`NodeEnd`（`__end__`）— 未声明时自动创建
+- 所有节点必须**从 `NodeStart` 可达**且**能到达 `NodeEnd`**（BFS 验证）
+- 连接在 `Build()` 后固定，不可运行时修改
+
+### 节点（Node）
+
+图中的顶点，代表一个离散状态。
+
+| 字段 | 类型 | 描述 |
+|------|------|------|
+| `ID` | `NodeID` | 唯一标识 |
+| `Actions` | `[]ActionDef[T]` | 有序列表：组自操作 → 节点自操作 → 转换 |
+| `OnEnter` | `[]Hook[T]` | 入口钩子：Group.OnEnter → Node.OnEnter |
+| `OnExit` | `[]Hook[T]` | 出口钩子：Node.OnExit → Group.OnExit |
+
+### 操作（Action）
+
+附加在节点上的操作单元，通过索引标识。
+
+| 类型 | 描述 |
+|------|------|
+| `Transition` | 驱动机器到另一个节点。 |
+| `SelfAction` | 在当前节点上执行，不改变状态。 |
+
+### 组（Group）
+
+构建期的组织概念。组在成员节点间共享钩子和自操作。
+
+- **钩子包装**：OnEnter → `Group.OnEnter` 然后 `Node.OnEnter`；OnExit → `Node.OnExit` 然后 `Group.OnExit`
+- **自操作合并**：组自操作被前置到每个成员节点的操作列表
+- 一个节点最多属于**一个**组
+- 组在**构建期展开**，运行时没有 Group 结构体
+
+---
+
+## Builder API
+
+Builder 使用 **Gin 风格闭包模式**定义图结构。
+
+### 系统起始节点
+
+```go
+b := sm.NewBuilder[OrderMeta]()
+
+b.Node(sm.NodeStart, func(n *sm.NodeBuilder[OrderMeta]) {
+    n.Transition("pending", initHandler)
+})
+```
+
+### 普通节点
+
+```go
+b.Node("pending", func(n *sm.NodeBuilder[OrderMeta]) {
+    n.Transition("approved", myHandler)
+    n.Self(auditHandler)
+    n.OnEnter(func(ctx sm.Context[OrderMeta]) error {
+        log.Println("进入 pending")
+        return nil
+    })
+    n.OnExit(func(ctx sm.Context[OrderMeta]) error {
+        log.Println("离开 pending")
+        return nil
+    })
+})
+```
+
+### 终止转换
+
+```go
+b.Node("shipped", func(n *sm.NodeBuilder[OrderMeta]) {
+    n.Transition(sm.NodeEnd, completeHandler)
+})
+// 未显式声明时 NodeEnd 自动创建
+```
+
+### 节点分组
+
+```go
+b.Group("fulfillment", func(g *sm.GroupBuilder[OrderMeta]) {
+    g.OnEnter(func(ctx sm.Context[OrderMeta]) error {
+        log.Println("进入履约阶段")
+        return nil
+    })
+    g.OnExit(func(ctx sm.Context[OrderMeta]) error {
+        log.Println("离开履约阶段")
+        return nil
+    })
+    g.Self(sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+        log.Println("履约审计")
+        return nil
+    }))
+
+    g.Node("paid", func(n *sm.NodeBuilder[OrderMeta]) {
+        n.Transition("shipped", shipHandler)
+    })
+    g.Node("shipped", func(n *sm.NodeBuilder[OrderMeta]) {
+        n.Transition(sm.NodeEnd, deliverHandler)
+    })
+})
+```
+
+### 机器级钩子
+
+```go
+b.OnMachineEnter(func(ctx sm.Context[OrderMeta]) error {
+    log.Printf("机器 %s 启动", ctx.MachineID)
+    return nil
+})
+
+b.OnMachineExit(func(ctx sm.Context[OrderMeta]) error {
+    log.Printf("机器 %s 结束 (state=%d)", ctx.MachineID, ctx.State)
+    return nil
+})
+```
+
+### 构建与验证
+
+```go
+graph, err := b.Build()
+```
+
+`Build()` 执行以下验证：
+
+| # | 验证项 | 错误 |
+|---|--------|------|
+| 1 | 节点 ID 不重复 | `ErrGraphInvalid` |
+| 2 | 节点不属于多个组 | `ErrNodeInMultipleGroups` |
+| 3 | `NodeStart` 已声明 | `ErrGraphInvalid` |
+| 4 | `NodeEnd` 无出边 | `ErrGraphInvalid` |
+| 5 | 所有 Transition 目标存在 | `ErrGraphInvalid` |
+| 6 | 所有节点从 `NodeStart` 可达且能到达 `NodeEnd`（BFS） | `ErrGraphInvalid` |
+
+---
+
+## Machine API
+
+所有运行时方法以 `context.Context` 作为第一个参数。
+
+### 创建机器
+
+```go
+ctx := context.Background()
+
+// 直接创建（无 Manager）
+m := sm.New("order-001", graph, sm.WithMetadata(OrderMeta{OrderID: "ORD-001"}))
+
+// 通过 Manager 创建（推荐）
+mgr := sm.NewManager(graph)
+m, err := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "ORD-001"}))
+```
+
+### 转换状态
+
+```go
+err := m.TransitTo(ctx, "paid")
+
+// 先执行自操作再转换
+err := m.TransitTo(ctx, "shipped", 0, 1)
+```
+
+**`TransitTo` 内部执行顺序**：
+
+```
+1. 检查 cancelPending → 为 true 则立即取消
+2. 查找到目标节点的 Transition
+3. 预提交（任何失败即中止，不改变状态）：
+   a. 执行指定的自操作（按索引）
+   b. 运行当前节点的 OnExit 钩子
+   c. 执行 Transition Handler
+4. ━━━ 提交点 ━━━（当前节点已更新）
+5. 后提交（不回滚）：
+   a. 运行目标节点的 OnEnter 钩子
+   b. 若目标为 NodeEnd → 标记 Completed，运行 OnMachineExit
+   c. 调用 onPersist 回调
+```
+
+### 执行自操作
+
+```go
+err := m.RunSelf(ctx, 0)
+```
+
+### 取消
+
+```go
+// 优雅取消 — 在下次 TransitTo 时生效
+err := m.Cancel(ctx, false)
+
+// 强制取消 — 立即设置为 Cancelled 状态
+err := m.Cancel(ctx, true)
+```
+
+### 强制跳转
+
+```go
+// 绕过所有图规则 — 不执行钩子或 Handler
+err := m.ForceState(ctx, "paid")
+```
+
+### 查询状态
+
+```go
+m.ID()          // "order-001"
+m.CurrentNode() // 当前 NodeID
+m.State()       // MachineRunning | MachineCompleted | MachineCancelled
+m.IsCompleted() // bool
+```
+
+---
+
+## 实现 Handler
+
+### ActionHandler 接口
+
+```go
+type ActionHandler[T any] interface {
+    Execute(ctx Context[T]) error
+}
+```
+
+**函数适配器：**
+
+```go
+handler := sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+    return processPayment(ctx.Metadata.OrderID)
+})
+```
+
+**结构体实现接口：**
+
+```go
+type PaymentHandler struct {
+    gateway PaymentGateway
+}
+
+func (h *PaymentHandler) Execute(ctx sm.Context[OrderMeta]) error {
+    return h.gateway.Charge(ctx.Metadata.OrderID, ctx.Metadata.Amount)
+}
+```
+
+### Context
+
+每个 Handler 和钩子都会收到一个内嵌 `context.Context` 的 `Context[T]`：
+
+```go
+type Context[T any] struct {
+    context.Context
+    MachineID   string
+    CurrentNode NodeID
+    State       MachineState
+    Metadata    T
+}
+```
+
+Handler 可以直接使用 Go context 的方法：
+
+```go
+handler := sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+    select {
+    case <-ctx.Done():
+        return ctx.Err()
+    default:
+        return doWork(ctx.Metadata.OrderID)
+    }
+})
+```
+
+---
+
+## Manager
+
+`Manager[T]` 通过 key 管理多个 `Machine[T]` 实例，内置并发安全。
+
+```go
+ctx := context.Background()
+mgr := sm.NewManager(graph)
+
+m, err := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "001"}))
+m, ok := mgr.Get("order-001")
+err := mgr.Cancel(ctx, "order-001", true)
+err := mgr.ForceState(ctx, "order-001", "paid")
+```
+
+当机器到达终态（`Completed` 或 `Cancelled`）时，会**自动从 Manager 中移除**并从 Store 中删除。
+
+---
+
+## 持久化与恢复
+
+### 实现 Store 接口
+
+```go
+type Store[T any] interface {
+    Save(ctx context.Context, key string, snapshot Snapshot[T]) error
+    Load(ctx context.Context, key string) (Snapshot[T], error)
+    Delete(ctx context.Context, key string) error
+    ListAll(ctx context.Context) (map[string]Snapshot[T], error)
+}
+```
+
+### 示例：内存 Store
+
+```go
+type MemStore[T any] struct {
+    mu   sync.RWMutex
+    data map[string]sm.Snapshot[T]
+}
+
+func (s *MemStore[T]) Save(ctx context.Context, key string, snap sm.Snapshot[T]) error {
+    s.mu.Lock()
+    defer s.mu.Unlock()
+    s.data[key] = snap
+    return nil
+}
+
+func (s *MemStore[T]) Load(ctx context.Context, key string) (sm.Snapshot[T], error) {
+    s.mu.RLock()
+    defer s.mu.RUnlock()
+    snap, ok := s.data[key]
+    if !ok {
+        return sm.Snapshot[T]{}, fmt.Errorf("not found: %s", key)
+    }
+    return snap, nil
+}
+
+func (s *MemStore[T]) Delete(ctx context.Context, key string) error {
+    s.mu.Lock()
+    defer s.mu.Unlock()
+    delete(s.data, key)
+    return nil
+}
+
+func (s *MemStore[T]) ListAll(ctx context.Context) (map[string]sm.Snapshot[T], error) {
+    s.mu.RLock()
+    defer s.mu.RUnlock()
+    result := make(map[string]sm.Snapshot[T], len(s.data))
+    for k, v := range s.data {
+        result[k] = v
+    }
+    return result, nil
+}
+```
+
+### 集成使用
+
+```go
+store := &MemStore[OrderMeta]{data: make(map[string]sm.Snapshot[OrderMeta])}
+mgr := sm.NewManager(graph, sm.WithStore(store))
+
+m, _ := mgr.Create(ctx, "order-001")
+m.TransitTo(ctx, "pending")  // 快照已保存
+
+// 重启后
+mgr2 := sm.NewManager(graph, sm.WithStore(store))
+err := mgr2.Recover(ctx)
+```
+
+### 快照格式
+
+```go
+type Snapshot[T any] struct {
+    MachineID     string       `json:"machine_id"`
+    CurrentNode   NodeID       `json:"current_node"`
+    State         MachineState `json:"state"`
+    CancelPending bool         `json:"cancel_pending"`
+    Metadata      T            `json:"metadata"`
+}
+```
+
+---
+
+## 错误处理
+
+所有错误都是**哨兵错误**，可用 `errors.Is` 检查：
+
+### 构建期错误
+
+| 错误 | 描述 |
+|------|------|
+| `ErrGraphInvalid` | 图结构验证失败 |
+| `ErrNodeInMultipleGroups` | 节点被添加到多个组 |
+
+### 运行时错误
+
+| 错误 | 描述 |
+|------|------|
+| `ErrMachineNotRunning` | 对已完成或已取消的机器执行操作 |
+| `ErrNoTransition` | 当前节点到目标节点没有 Transition |
+| `ErrInvalidActionIndex` | 自操作索引越界 |
+| `ErrNotSelfAction` | 指定索引的操作不是 `SelfAction` |
+| `ErrCancelPending` | `TransitTo` 检测到挂起的取消并完成了取消操作 |
+| `ErrNodeNotFound` | `ForceState` 目标节点在图中不存在 |
+
+### 后提交哨兵错误
+
+| 错误 | 描述 |
+|------|------|
+| `ErrOnEnterFailed` | 状态已提交后 OnEnter 钩子失败 |
+| `ErrOnMachineExitFailed` | 机器标记为终态后 OnMachineExit 钩子失败 |
+| `ErrStoreFailure` | 状态已提交后持久化回调失败 |
+
+### Manager 错误
+
+| 错误 | 描述 |
+|------|------|
+| `ErrMachineExists` | 使用已存在的 key 调用 `Create` |
+| `ErrMachineNotFound` | 使用未知 key 调用 `Cancel` 或 `ForceState` |
+
+---
+
+## 完整示例：订单工作流
+
+```go
+package main
+
+import (
+    "context"
+    sm "github.com/smallAndUgly/go-statemachine"
+    "log"
+)
+
+type OrderMeta struct {
+    OrderID string
+    Amount  float64
+}
+
+func main() {
+    ctx := context.Background()
+    b := sm.NewBuilder[OrderMeta]()
+
+    b.OnMachineEnter(func(ctx sm.Context[OrderMeta]) error {
+        log.Printf("[%s] 机器启动", ctx.MachineID)
+        return nil
+    })
+    b.OnMachineExit(func(ctx sm.Context[OrderMeta]) error {
+        log.Printf("[%s] 机器结束, state=%d", ctx.MachineID, ctx.State)
+        return nil
+    })
+
+    b.Node(sm.NodeStart, func(n *sm.NodeBuilder[OrderMeta]) {
+        n.Transition("pending", sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+            log.Printf("[%s] 订单已创建", ctx.MachineID)
+            return nil
+        }))
+    })
+
+    b.Node("pending", func(n *sm.NodeBuilder[OrderMeta]) {
+        n.Transition("paid", sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+            log.Printf("[%s] 支付: order=%s, amount=%.2f", ctx.MachineID, ctx.Metadata.OrderID, ctx.Metadata.Amount)
+            return nil
+        }))
+        n.Transition("cancelled", sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+            log.Printf("[%s] 订单取消", ctx.MachineID)
+            return nil
+        }))
+    })
+
+    b.Group("fulfillment", func(g *sm.GroupBuilder[OrderMeta]) {
+        g.OnEnter(func(ctx sm.Context[OrderMeta]) error {
+            log.Printf("[%s] 进入履约阶段", ctx.MachineID)
+            return nil
+        })
+        g.Self(sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+            log.Printf("[%s] 审计日志", ctx.MachineID)
+            return nil
+        }))
+        g.Node("paid", func(n *sm.NodeBuilder[OrderMeta]) {
+            n.Transition("shipped", sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+                log.Printf("[%s] 已发货", ctx.MachineID)
+                return nil
+            }))
+        })
+        g.Node("shipped", func(n *sm.NodeBuilder[OrderMeta]) {
+            n.Transition(sm.NodeEnd, sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+                log.Printf("[%s] 已签收", ctx.MachineID)
+                return nil
+            }))
+        })
+    })
+
+    b.Node("cancelled", func(n *sm.NodeBuilder[OrderMeta]) {
+        n.Transition(sm.NodeEnd, sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
+            log.Printf("[%s] 取消归档", ctx.MachineID)
+            return nil
+        }))
+    })
+
+    graph, _ := b.Build()
+    mgr := sm.NewManager(graph)
+
+    // 正常流程
+    m, _ := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "ORD-001", Amount: 99.90}))
+    m.TransitTo(ctx, "pending")
+    m.TransitTo(ctx, "paid")
+    m.TransitTo(ctx, "shipped", 0) // 发货前执行组自操作
+    m.TransitTo(ctx, sm.NodeEnd)
+    log.Printf("order-001 completed=%v", m.IsCompleted())
+
+    // 强制取消
+    m2, _ := mgr.Create(ctx, "order-002")
+    m2.Cancel(ctx, true)
+
+    // 优雅取消
+    m3, _ := mgr.Create(ctx, "order-003")
+    m3.TransitTo(ctx, "pending")
+    m3.Cancel(ctx, false)
+    err := m3.TransitTo(ctx, "paid") // 触发取消
+    log.Printf("order-003 cancel: %v", err) // ErrCancelPending
+}
+```
+
+---
+
+## 架构
+
+```
+┌────────────────────────────────────────────────────────┐
+│                      Manager[T]                        │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐ │
+│  │ Machine[T] #1 │  │ Machine[T] #2 │  │ Machine[T] #N │ │
+│  │  key="ord-1"  │  │  key="ord-2"  │  │  key="ord-N"  │ │
+│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘ │
+│         └──────────────────┼──────────────────┘         │
+│                     ┌──────┴──────┐                     │
+│                     │  Graph[T]   │ （共享、不可变）      │
+│                     └─────────────┘                     │
+│         ┌──────────────────────────────────┐            │
+│         │      Store[T]（可选）             │            │
+│         │  Save / Load / Delete / ListAll  │            │
+│         │  （均接受 context.Context）       │            │
+│         └──────────────────────────────────┘            │
+└────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 设计决策
+
+| 决策 | 理由 |
+|------|------|
+| 全链路泛型（`[T any]`） | 编译期类型安全。Metadata 零类型断言。 |
+| 系统定义 `NodeStart`/`NodeEnd` | 消除配置错误。一致的入口/出口。 |
+| 所有运行时方法带 `context.Context` | 符合 Go 惯例。支持取消、超时和值传递。 |
+| 扁平单包 | 无循环依赖，导入路径简洁。 |
+| Gin 风格闭包 | 符合人体工学的 Builder API。有作用域的节点/组配置。 |
+| 构建期 BFS 验证 | 在创建任何机器之前捕获孤立节点和死胡同。 |
+| 预/后提交分离 | 明确契约：预提交可安全重试，后提交可能需要补偿。 |
+| 公开 `Graph.Node()` 深拷贝 | 外部调用者无法修改共享图。 |
+| Manager 终态自动清理 | 终态机器从 map 移除并从 Store 删除。 |
+
+---
+
+## API 参考
+
+### 常量
+
+| 常量 | 值 | 描述 |
+|------|------|------|
+| `NodeStart` | `"__start__"` | 系统定义的起始节点 |
+| `NodeEnd` | `"__end__"` | 系统定义的终止节点 |
+
+### 类型
+
+| 类型 | 描述 |
+|------|------|
+| `NodeID` | `string` — 唯一节点标识 |
+| `ActionKind` | `int` — `Transition` 或 `SelfAction` |
+| `MachineState` | `int` — `MachineRunning`、`MachineCompleted`、`MachineCancelled` |
+| `Context[T]` | 执行上下文；内嵌 `context.Context`，类型化 `Metadata T` |
+| `ActionHandler[T]` | 接口：`Execute(Context[T]) error` |
+| `ActionHandlerFunc[T]` | `func(Context[T]) error` — 将函数适配为 `ActionHandler[T]` |
+| `Hook[T]` | `func(Context[T]) error` — 生命周期回调 |
+| `Snapshot[T]` | 可 JSON 序列化的机器状态，用于持久化 |
+
+### Builder
+
+| 方法 | 描述 |
+|------|------|
+| `NewBuilder[T]()` | 创建新的图构建器 |
+| `b.Node(id, configure)` | 添加节点 |
+| `b.Group(name, configure)` | 添加节点分组 |
+| `b.OnMachineEnter(hook)` | 设置机器级入口钩子 |
+| `b.OnMachineExit(hook)` | 设置机器级出口钩子 |
+| `b.Build()` | 验证并构建不可变 `*Graph[T]` |
+
+### Machine
+
+| 方法 | 描述 |
+|------|------|
+| `New[T](id, graph, opts...)` | 从 `NodeStart` 创建机器 |
+| `FromSnapshot[T](graph, snap)` | 从快照恢复机器 |
+| `m.TransitTo(ctx, target, selfActions...)` | 驱动转换 |
+| `m.RunSelf(ctx, index)` | 执行自操作 |
+| `m.Cancel(ctx, force)` | 取消机器 |
+| `m.ForceState(ctx, node)` | 跳转到任意节点 |
+| `m.BuildContext(ctx)` | 构建执行上下文 |
+| `m.SetOnPersist(fn)` | 设置持久化回调 |
+
+### Manager
+
+| 方法 | 描述 |
+|------|------|
+| `NewManager[T](graph, opts...)` | 创建 Manager |
+| `WithStore[T](store)` | Manager 选项：启用持久化 |
+| `mgr.Create(ctx, key, opts...)` | 创建并注册新机器 |
+| `mgr.Get(key)` | 按 key 获取机器 |
+| `mgr.Cancel(ctx, key, force)` | 按 key 取消机器 |
+| `mgr.ForceState(ctx, key, node)` | 强制机器到指定状态 |
+| `mgr.Recover(ctx)` | 从 Store 恢复所有未完成的机器 |
+
+---
+
+## 许可证
+
+Apache License 2.0
