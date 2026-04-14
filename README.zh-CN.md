@@ -126,7 +126,7 @@ func main() {
 
 | 类型 | 描述 |
 |------|------|
-| **Transition** | 驱动机器到另一个节点。**Handler 可选** — 不指定时为纯状态记录（事件模式）。 |
+| **Transition** | 驱动机器到另一个节点。**Handler 可选，支持多个** — 支持 0、1 或多个 Handler，按顺序执行。不指定时为纯状态记录（事件模式）。 |
 | **SelfAction** | 通过**名称**标识，在当前节点上执行，不改变状态。典型场景：自旋、重试、数据采集。 |
 
 ### 组（Group）
@@ -279,7 +279,7 @@ err := m.TransitTo(ctx, "shipped", "audit")
 3. 预提交（任何失败即中止，不改变状态）：
    a. 按名称执行指定的自操作
    b. 运行当前节点的 OnExit 钩子
-   c. 执行 Transition Handler（若有；无则跳过）
+   c. 依次执行 Transition Handler（若有；无则跳过）
 4. ━━━ 提交点 ━━━（当前节点已更新）
 5. 后提交（不回滚）：
    a. 运行目标节点的 OnEnter 钩子
@@ -685,7 +685,7 @@ func main() {
 | `ActionHandler[T]` | 接口：`Execute(Context[T]) error` |
 | `ActionHandlerFunc[T]` | `func(Context[T]) error` — 将函数适配为 `ActionHandler[T]` |
 | `Hook[T]` | `func(Context[T]) error` — 生命周期回调 |
-| `TransitionDef[T]` | 推进行动定义：`Target NodeID`，可选 `Handler ActionHandler[T]` |
+| `TransitionDef[T]` | 推进行动定义：`Target NodeID`，可选 `Handlers []ActionHandler[T]` |
 | `Snapshot[T]` | 可 JSON 序列化的机器状态，用于持久化 |
 
 ### Builder

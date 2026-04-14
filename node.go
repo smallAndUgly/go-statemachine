@@ -2,8 +2,8 @@ package statemachine
 
 // TransitionDef defines a single transition (edge) from a node.
 type TransitionDef[T any] struct {
-	Target  NodeID           // target node
-	Handler ActionHandler[T] // optional: nil means pure state recording (event mode)
+	Target   NodeID             // target node
+	Handlers []ActionHandler[T] // optional: empty means pure state recording (event mode)
 }
 
 // NodeDef is the fully-expanded definition of a node after Build().

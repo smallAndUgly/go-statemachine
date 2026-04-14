@@ -20,10 +20,7 @@ func (nb *NodeBuilder[T]) OnExit(hook Hook[T]) {
 }
 
 func (nb *NodeBuilder[T]) Transition(target NodeID, handler ...ActionHandler[T]) {
-	td := TransitionDef[T]{Target: target}
-	if len(handler) > 0 {
-		td.Handler = handler[0]
-	}
+	td := TransitionDef[T]{Target: target, Handlers: handler}
 	nb.transitions = append(nb.transitions, td)
 }
 

@@ -126,7 +126,7 @@ An operation unit attached to a node.
 
 | Kind | Description |
 |------|-------------|
-| **Transition** | Drives the machine to a different node. **Handler is optional** — omitting the handler makes it a pure state recording (event mode). |
+| **Transition** | Drives the machine to a different node. **Handlers are optional** — supports 0, 1, or multiple handlers executed in order. Omitting all handlers makes it pure state recording (event mode). |
 | **SelfAction** | Identified by **name**, executed on the current node without state change. Typical uses: spin, retry, data collection. |
 
 ### Group
@@ -279,7 +279,7 @@ err := m.TransitTo(ctx, "shipped", "audit")
 3. Pre-commit (abort on any failure, no state change):
    a. Execute specified self-actions (by name)
    b. Run current node's OnExit hooks
-   c. Execute transition handler (if present; skip if nil)
+   c. Execute transition handlers in order (if any; skip if empty)
 4. ━━━ Commit point ━━━ (current node updated)
 5. Post-commit (no rollback):
    a. Run target node's OnEnter hooks
@@ -685,7 +685,7 @@ func main() {
 | `ActionHandler[T]` | Interface: `Execute(Context[T]) error` |
 | `ActionHandlerFunc[T]` | `func(Context[T]) error` — adapts a function to `ActionHandler[T]` |
 | `Hook[T]` | `func(Context[T]) error` — lifecycle callback |
-| `TransitionDef[T]` | Transition definition: `Target NodeID`, optional `Handler ActionHandler[T]` |
+| `TransitionDef[T]` | Transition definition: `Target NodeID`, optional `Handlers []ActionHandler[T]` |
 | `Snapshot[T]` | JSON-serializable machine state for persistence |
 
 ### Builder

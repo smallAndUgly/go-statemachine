@@ -165,9 +165,8 @@ func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, selfActions .
 		}
 	}
 
-	// Handler is optional: nil means event mode
-	if trans.Handler != nil {
-		if err := trans.Handler.Execute(smCtx); err != nil {
+	for _, h := range trans.Handlers {
+		if err := h.Execute(smCtx); err != nil {
 			return err
 		}
 	}
