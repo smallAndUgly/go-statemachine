@@ -419,9 +419,20 @@ m, err := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "001"}
 m, ok := mgr.Get("order-001")
 err := mgr.Cancel(ctx, "order-001", true)
 err := mgr.ForceState(ctx, "order-001", "paid")
+mgr.Range(func(key string, m *sm.Machine[OrderMeta]) bool {
+    return true
+})
 ```
 
 当机器到达终态（`Completed` 或 `Cancelled`）时，会**自动从 Manager 中移除**并从 Store 中删除。
+
+`Range` 采用**快照语义**：先在读锁内复制当前 Manager 内容，释放锁后再调用 `fn`。
+这意味着：
+
+- `fn` 内可以安全调用任意 `Manager` 或 `Machine` 方法，包括可能让机器完成或取消的方法。
+- 快照之后新增或移除的机器，对本次 `Range` 不可见。
+- 传给 `fn` 的某台机器，在 `fn` 真正执行时，可能已经不在 Manager 中。
+- 遍历顺序不保证稳定。
 
 ---
 
@@ -747,6 +758,7 @@ func main() {
 | `WithStore[T](store)` | Manager 选项：启用持久化 |
 | `mgr.Create(ctx, key, opts...)` | 创建并注册新机器 |
 | `mgr.Get(key)` | 按 key 获取机器 |
+| `mgr.Range(fn)` | 遍历当前机器快照；`fn` 返回 `false` 可提前停止 |
 | `mgr.Cancel(ctx, key, force)` | 按 key 取消机器 |
 | `mgr.ForceState(ctx, key, node)` | 强制机器到指定状态 |
 | `mgr.Recover(ctx)` | 从 Store 恢复所有未完成的机器 |

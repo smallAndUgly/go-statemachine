@@ -419,9 +419,20 @@ m, err := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "001"}
 m, ok := mgr.Get("order-001")
 err := mgr.Cancel(ctx, "order-001", true)
 err := mgr.ForceState(ctx, "order-001", "paid")
+mgr.Range(func(key string, m *sm.Machine[OrderMeta]) bool {
+    return true
+})
 ```
 
 When a machine reaches a terminal state (`Completed` or `Cancelled`), it is **automatically removed** from the manager and deleted from the store.
+
+`Range` uses **snapshot semantics**: it snapshots the current manager contents under a read lock, releases the lock, and then calls `fn`.
+This means:
+
+- `fn` may safely call any `Manager` or `Machine` methods, including methods that can complete or cancel machines.
+- Machines added or removed after the snapshot is taken are not visible in the current `Range` call.
+- A machine passed to `fn` may already have been removed from the manager by the time `fn` runs.
+- Iteration order is undefined.
 
 ---
 
@@ -747,6 +758,7 @@ func main() {
 | `WithStore[T](store)` | Manager option: enable persistence |
 | `mgr.Create(ctx, key, opts...)` | Create and register a new machine |
 | `mgr.Get(key)` | Retrieve a machine by key |
+| `mgr.Range(fn)` | Iterate over a snapshot of current machines; callback may stop early by returning `false` |
 | `mgr.Cancel(ctx, key, force)` | Cancel a machine by key |
 | `mgr.ForceState(ctx, key, node)` | Force a machine to a specific state |
 | `mgr.Recover(ctx)` | Restore all incomplete machines from store |

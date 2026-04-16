@@ -150,3 +150,25 @@ func (mgr *Manager[T]) Recover(ctx context.Context) error {
 
 	return nil
 }
+
+// Range iterates over all active Machine instances.
+// fn returns false to stop early.
+// The machines map is snapshotted under a read lock before iteration,
+// so fn is free to call any Manager or Machine methods without risk of deadlock.
+// Machines added or removed after the snapshot is taken are not visible in this call.
+func (mgr *Manager[T]) Range(fn func(key string, m *Machine[T]) bool) {
+	mgr.mu.RLock()
+	keys := make([]string, 0, len(mgr.machines))
+	machines := make([]*Machine[T], 0, len(mgr.machines))
+	for k, v := range mgr.machines {
+		keys = append(keys, k)
+		machines = append(machines, v)
+	}
+	mgr.mu.RUnlock()
+
+	for i, k := range keys {
+		if !fn(k, machines[i]) {
+			return
+		}
+	}
+}
