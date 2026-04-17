@@ -7,6 +7,7 @@ var (
 	ErrNodeInMultipleGroups = errors.New("statemachine: node belongs to multiple groups")
 	ErrSelfActionConflict   = errors.New("statemachine: self-action name conflict between group and node")
 	ErrMachineNotRunning    = errors.New("statemachine: machine is not running")
+	ErrMachineBusy          = errors.New("statemachine: machine is busy executing another operation")
 	ErrNoTransition         = errors.New("statemachine: no transition to target state from current node")
 	ErrSelfActionNotFound   = errors.New("statemachine: self-action not found by name")
 	ErrCancelPending        = errors.New("statemachine: cancel is pending, waiting for completion")

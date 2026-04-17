@@ -87,9 +87,9 @@ func main() {
         Amount:  99.90,
     }))
 
-    m.TransitTo(ctx, "pending")
-    m.TransitTo(ctx, "paid")
-    m.TransitTo(ctx, sm.NodeEnd)
+    m.TransitTo(ctx, "pending", nil)
+    m.TransitTo(ctx, "paid", nil)
+    m.TransitTo(ctx, sm.NodeEnd, nil)
 
     log.Println(m.IsCompleted()) // true
 }
@@ -279,17 +279,28 @@ err := m.TransitTo(ctx, "shipped", &report, "audit", "log")
 **Execution order within `TransitTo`**:
 
 ```
-1. Check cancelPending → if true, cancel immediately
-2. Find transition to target node
-3. Pre-commit (abort on any failure, no state change):
-   a. Execute specified self-actions (by name)
-   b. Run current node's OnExit hooks
-   c. Execute transition handlers in order (if any; skip if empty)
-4. ━━━ Commit point ━━━ (current node updated)
-5. Post-commit (no rollback):
-   a. Run target node's OnEnter hooks
-   b. If target is NodeEnd → mark Completed, run OnMachineExit
-   c. Call onPersist callback
+Phase 1 — Acquire & Validate (mu locked):
+  1. acquireBusy(ctx) → busy=true or reentrant or ErrMachineBusy
+  2. Check cancelPending → if true, cancel immediately
+  3. Find transition to target node
+  4. Validate self-action names
+  5. buildContext, mu.Unlock()
+
+Phase 2 — Pre-commit Execution (UNLOCKED):
+  a. Execute specified self-actions (by name)
+  b. Run current node’s OnExit hooks
+  c. Execute transition handlers in order (if any; skip if empty)
+  (abort on any failure, no state change)
+
+Phase 3 — Commit (mu locked):
+  ━━━ current node updated ━━━
+
+Phase 4 — Post-commit (UNLOCKED, no rollback):
+  a. Run target node’s OnEnter hooks
+  b. If target is NodeEnd → mark Completed, run OnMachineExit
+
+Phase 5 — Finalize (mu locked → UNLOCKED):
+  snapshot + releaseBusy + onPersist
 ```
 
 ### Running Self-Actions
@@ -499,7 +510,7 @@ store := &MemStore[OrderMeta]{data: make(map[string]sm.Snapshot[OrderMeta])}
 mgr := sm.NewManager(graph, sm.WithStore(store))
 
 m, _ := mgr.Create(ctx, "order-001")
-m.TransitTo(ctx, "pending")  // snapshot saved
+m.TransitTo(ctx, "pending", nil)  // snapshot saved
 
 // After restart
 mgr2 := sm.NewManager(graph, sm.WithStore(store))
@@ -536,6 +547,7 @@ All errors are **sentinel errors** checkable with `errors.Is`:
 | Error | Description |
 |-------|-------------|
 | `ErrMachineNotRunning` | Operation attempted on a completed or cancelled machine |
+| `ErrMachineBusy` | Another operation is in-flight on this machine (concurrent external call) |
 | `ErrNoTransition` | No transition from current node to specified target |
 | `ErrSelfActionNotFound` | Self-action with specified name not found on current node |
 | `ErrCancelPending` | `TransitTo` detected a pending cancel and finalized cancellation |
@@ -643,10 +655,10 @@ func main() {
 
     // Happy path
     m, _ := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "ORD-001", Amount: 99.90}))
-    m.TransitTo(ctx, "pending")
-    m.TransitTo(ctx, "paid")
-    m.TransitTo(ctx, "shipped", "audit") // run named self-action before shipping
-    m.TransitTo(ctx, sm.NodeEnd)
+    m.TransitTo(ctx, "pending", nil)
+    m.TransitTo(ctx, "paid", nil)
+    m.TransitTo(ctx, "shipped", nil, "audit") // run named self-action before shipping
+    m.TransitTo(ctx, sm.NodeEnd, nil)
     log.Printf("order-001 completed=%v", m.IsCompleted())
 
     // Force cancel
@@ -655,9 +667,9 @@ func main() {
 
     // Graceful cancel
     m3, _ := mgr.Create(ctx, "order-003")
-    m3.TransitTo(ctx, "pending")
+    m3.TransitTo(ctx, "pending", nil)
     m3.Cancel(ctx, false)
-    err := m3.TransitTo(ctx, "paid") // triggers cancellation
+    err := m3.TransitTo(ctx, "paid", nil) // triggers cancellation
     log.Printf("order-003 cancel: %v", err) // ErrCancelPending
 }
 ```
@@ -698,6 +710,7 @@ func main() {
 | Gin-style closures | Ergonomic builder API. Scoped node/group configuration. |
 | Build-time BFS validation | Catches orphan nodes and dead ends before any machine is created. |
 | Pre/post-commit split | Clear contract: pre-commit safe to retry, post-commit may need compensation. |
+| Split-Phase Locking | `mu` only held for field reads/writes; `busy` + context-based ownership serializes execution trees. Structurally eliminates cross-machine deadlocks. |
 | Deep-copy public `Graph.Node()` | External callers cannot mutate the shared graph. |
 | Manager auto-cleanup on terminal | Terminal machines removed from map and deleted from store. |
 
@@ -743,11 +756,11 @@ func main() {
 |--------|-------------|
 | `New[T](id, graph, opts...)` | Create a machine at `NodeStart` |
 | `FromSnapshot[T](graph, snap)` | Restore a machine from snapshot |
-| `m.TransitTo(ctx, target, selfActions...)` | Drive transition |
-| `m.RunSelf(ctx, name)` | Execute a named self-action |
+| `m.TransitTo(ctx, target, event, selfActions...)` | Drive transition |
+| `m.RunSelf(ctx, name, event)` | Execute a named self-action |
 | `m.Cancel(ctx, force)` | Cancel the machine |
-| `m.ForceState(ctx, node)` | Jump to any node |
-| `m.BuildContext(ctx)` | Build execution context |
+| `m.ForceState(ctx, node)` | Jump to any node (returns `ErrMachineBusy` if busy) |
+| `m.BuildContext(ctx, event)` | Build execution context |
 | `m.SetOnPersist(fn)` | Set persistence callback |
 
 ### Manager

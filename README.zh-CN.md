@@ -87,9 +87,9 @@ func main() {
         Amount:  99.90,
     }))
 
-    m.TransitTo(ctx, "pending")
-    m.TransitTo(ctx, "paid")
-    m.TransitTo(ctx, sm.NodeEnd)
+    m.TransitTo(ctx, "pending", nil)
+    m.TransitTo(ctx, "paid", nil)
+    m.TransitTo(ctx, sm.NodeEnd, nil)
 
     log.Println(m.IsCompleted()) // true
 }
@@ -279,17 +279,28 @@ err := m.TransitTo(ctx, "shipped", &report, "audit", "log")
 **`TransitTo` 内部执行顺序**：
 
 ```
-1. 检查 cancelPending → 为 true 则立即取消
-2. 查找到目标节点的 Transition
-3. 预提交（任何失败即中止，不改变状态）：
-   a. 按名称执行指定的自操作
-   b. 运行当前节点的 OnExit 钩子
-   c. 依次执行 Transition Handler（若有；无则跳过）
-4. ━━━ 提交点 ━━━（当前节点已更新）
-5. 后提交（不回滚）：
-   a. 运行目标节点的 OnEnter 钩子
-   b. 若目标为 NodeEnd → 标记 Completed，运行 OnMachineExit
-   c. 调用 onPersist 回调
+Phase 1 — Acquire & Validate（mu locked）：
+  1. acquireBusy(ctx) → busy=true 或可重入 或 ErrMachineBusy
+  2. 检查 cancelPending → 为 true 则立即取消
+  3. 查找到目标节点的 Transition
+  4. 验证自操作名称
+  5. buildContext, mu.Unlock()
+
+Phase 2 — 预提交执行（UNLOCKED）：
+  a. 按名称执行指定的自操作
+  b. 运行当前节点的 OnExit 钩子
+  c. 依次执行 Transition Handler（若有；无则跳过）
+  （任何失败即中止，不改变状态）
+
+Phase 3 — 提交（mu locked）：
+  ━━━ 当前节点已更新 ━━━
+
+Phase 4 — 后提交（UNLOCKED，不回滚）：
+  a. 运行目标节点的 OnEnter 钩子
+  b. 若目标为 NodeEnd → 标记 Completed，运行 OnMachineExit
+
+Phase 5 — 终结（mu locked → UNLOCKED）：
+  snapshot + releaseBusy + onPersist
 ```
 
 ### 执行自操作
@@ -499,7 +510,7 @@ store := &MemStore[OrderMeta]{data: make(map[string]sm.Snapshot[OrderMeta])}
 mgr := sm.NewManager(graph, sm.WithStore(store))
 
 m, _ := mgr.Create(ctx, "order-001")
-m.TransitTo(ctx, "pending")  // 快照已保存
+m.TransitTo(ctx, "pending", nil)  // 快照已保存
 
 // 重启后
 mgr2 := sm.NewManager(graph, sm.WithStore(store))
@@ -536,6 +547,7 @@ type Snapshot[T any] struct {
 | 错误 | 描述 |
 |------|------|
 | `ErrMachineNotRunning` | 对已完成或已取消的机器执行操作 |
+| `ErrMachineBusy` | 该机器正在执行另一个操作（外部并发调用） |
 | `ErrNoTransition` | 当前节点到目标节点没有 Transition |
 | `ErrSelfActionNotFound` | 当前节点上未找到指定名称的自操作 |
 | `ErrCancelPending` | `TransitTo` 检测到挂起的取消并完成了取消操作 |
@@ -643,10 +655,10 @@ func main() {
 
     // 正常流程
     m, _ := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "ORD-001", Amount: 99.90}))
-    m.TransitTo(ctx, "pending")
-    m.TransitTo(ctx, "paid")
-    m.TransitTo(ctx, "shipped", "audit") // 发货前执行命名自操作
-    m.TransitTo(ctx, sm.NodeEnd)
+    m.TransitTo(ctx, "pending", nil)
+    m.TransitTo(ctx, "paid", nil)
+    m.TransitTo(ctx, "shipped", nil, "audit") // 发货前执行命名自操作
+    m.TransitTo(ctx, sm.NodeEnd, nil)
     log.Printf("order-001 completed=%v", m.IsCompleted())
 
     // 强制取消
@@ -655,9 +667,9 @@ func main() {
 
     // 优雅取消
     m3, _ := mgr.Create(ctx, "order-003")
-    m3.TransitTo(ctx, "pending")
+    m3.TransitTo(ctx, "pending", nil)
     m3.Cancel(ctx, false)
-    err := m3.TransitTo(ctx, "paid") // 触发取消
+    err := m3.TransitTo(ctx, "paid", nil) // 触发取消
     log.Printf("order-003 cancel: %v", err) // ErrCancelPending
 }
 ```
@@ -698,6 +710,7 @@ func main() {
 | Gin 风格闭包 | 符合人体工学的 Builder API。有作用域的节点/组配置。 |
 | 构建期 BFS 验证 | 在创建任何机器之前捕获孤立节点和死胡同。 |
 | 预/后提交分离 | 明确契约：预提交可安全重试，后提交可能需要补偿。 |
+| Split-Phase Locking | `mu` 仅保护字段读写；`busy` + context-based ownership 序列化执行树。结构性消除跨 Machine 死锁。 |
 | 公开 `Graph.Node()` 深拷贝 | 外部调用者无法修改共享图。 |
 | Manager 终态自动清理 | 终态机器从 map 移除并从 Store 删除。 |
 
@@ -743,11 +756,11 @@ func main() {
 |------|------|
 | `New[T](id, graph, opts...)` | 从 `NodeStart` 创建机器 |
 | `FromSnapshot[T](graph, snap)` | 从快照恢复机器 |
-| `m.TransitTo(ctx, target, selfActions...)` | 驱动转换 |
-| `m.RunSelf(ctx, name)` | 执行命名自操作 |
+| `m.TransitTo(ctx, target, event, selfActions...)` | 驱动转换 |
+| `m.RunSelf(ctx, name, event)` | 执行命名自操作 |
 | `m.Cancel(ctx, force)` | 取消机器 |
-| `m.ForceState(ctx, node)` | 跳转到任意节点 |
-| `m.BuildContext(ctx)` | 构建执行上下文 |
+| `m.ForceState(ctx, node)` | 跳转到任意节点（busy 时返回 `ErrMachineBusy`） |
+| `m.BuildContext(ctx, event)` | 构建执行上下文 |
 | `m.SetOnPersist(fn)` | 设置持久化回调 |
 
 ### Manager

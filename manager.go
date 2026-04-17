@@ -66,14 +66,14 @@ func (mgr *Manager[T]) Create(ctx context.Context, key string, opts ...Option[T]
 	m := New(key, mgr.graph, opts...)
 
 	if hook := mgr.graph.OnMachineEnter(); hook != nil {
-		if err := hook(m.BuildContext(ctx, nil)); err != nil {
+		if err := hook(m.buildContext(ctx, nil)); err != nil {
 			return nil, err
 		}
 	}
 
 	startNode := mgr.graph.node(NodeStart)
 	for _, hook := range startNode.OnEnter {
-		if err := hook(m.BuildContext(ctx, nil)); err != nil {
+		if err := hook(m.buildContext(ctx, nil)); err != nil {
 			return nil, err
 		}
 	}
@@ -81,7 +81,7 @@ func (mgr *Manager[T]) Create(ctx context.Context, key string, opts ...Option[T]
 	m.SetOnPersist(mgr.persistCallback(key))
 
 	if mgr.store != nil {
-		if err := mgr.store.Save(ctx, key, m.Snapshot()); err != nil {
+		if err := mgr.store.Save(ctx, key, m.snapshot()); err != nil {
 			return nil, err
 		}
 	}
