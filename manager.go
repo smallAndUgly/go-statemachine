@@ -39,12 +39,16 @@ func NewManager[T any](g *Graph[T], opts ...ManagerOption[T]) *Manager[T] {
 func (mgr *Manager[T]) persistCallback(key string) func(context.Context, Snapshot[T]) error {
 	return func(ctx context.Context, s Snapshot[T]) error {
 		if s.State == MachineCompleted || s.State == MachineCancelled {
+			// Delete persistent state first; rollback if it fails
+			if mgr.store != nil {
+				if err := mgr.store.Delete(ctx, key); err != nil {
+					return err
+				}
+			}
+			// Only delete from memory after persistence succeeds
 			mgr.mu.Lock()
 			delete(mgr.machines, key)
 			mgr.mu.Unlock()
-			if mgr.store != nil {
-				return mgr.store.Delete(ctx, key)
-			}
 			return nil
 		}
 		if mgr.store != nil {
