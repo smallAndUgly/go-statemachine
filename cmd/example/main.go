@@ -70,12 +70,11 @@ func main() {
 		log.Fatal(err)
 	}
 
-	mgr := sm.NewManager(g)
-
-	m, err := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "001", Amount: 99.9}))
-	if err != nil {
-		log.Fatal(err)
-	}
+	// 裸模式：New() 返回 Machine[T] 接口，底层是非并发安全的裸实例
+	m := sm.New[OrderMeta]("order-001", g,
+		sm.WithMetadata(OrderMeta{OrderID: "001", Amount: 99.9}),
+	)
+	defer m.Close() // no-op for bare, good practice
 
 	m.TransitTo(ctx, "pending", nil)
 	m.TransitTo(ctx, "paid", nil)

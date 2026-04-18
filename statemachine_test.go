@@ -99,7 +99,7 @@ func buildOrderGraph(t *testing.T) *Graph[testMeta] {
 }
 
 // transit is a test helper that transits and fatals on error.
-func transit(t *testing.T, m *Machine[testMeta], ctx context.Context, targets ...NodeID) {
+func transit(t *testing.T, m Machine[testMeta], ctx context.Context, targets ...NodeID) {
 	t.Helper()
 	for _, target := range targets {
 		if err := m.TransitTo(ctx, target, nil); err != nil {
@@ -1110,10 +1110,9 @@ func TestStoreFailureWrapped(t *testing.T) {
 	})
 	g, _ := b.Build()
 
-	m := New("test", g)
-	m.SetOnPersist(func(ctx context.Context, s Snapshot[testMeta]) error {
+	m := New("test", g, WithOnPersist[testMeta](func(ctx context.Context, s Snapshot[testMeta]) error {
 		return errors.New("store down")
-	})
+	}))
 
 	err := m.TransitTo(ctx, NodeEnd, nil)
 	if !errors.Is(err, ErrStoreFailure) {
@@ -1651,7 +1650,7 @@ func TestChaos_ConcurrentHammering(t *testing.T) {
 	ctx := context.Background()
 	hooks := newChaosHooks[testMeta]()
 	g := buildChaosGraph(t, hooks)
-	mgr := NewManager(g)
+	mgr := NewManager(g, WithActor[testMeta]())
 	m, _ := mgr.Create(ctx, "chaos-10")
 	transit(t, m, ctx, "init", "reviewing")
 

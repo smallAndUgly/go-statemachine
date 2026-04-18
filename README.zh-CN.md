@@ -19,7 +19,8 @@
 - **节点分组** — 将节点编入组以共享生命周期钩子和自操作。构建期展开，运行时零开销。
 - **事务语义** — 预提交阶段失败即中止，不改变状态。后提交阶段不回滚。
 - **可插拔持久化** — 实现 `Store[T]` 接口即可持久化快照。Manager 在重启时自动恢复。
-- **Manager** — 通过 key 管理多个机器实例，内置并发安全。
+- **双并发模型** — 裸 `machine[T]`，并发写入时 panic（类似 Go map）。可选 `NewActor()` 封装体通过 goroutine + channel 序列化写操作，读操作通过 `atomic.Value` 无锁。两者均实现 `Machine[T]` 接口。
+- **Manager** — 通过 key 管理多个机器实例。默认裸模式；`WithActor()` 选项将所有实例封装为并发安全的 Actor。
 - **强制操作** — `ForceState` 绕过图规则用于运维场景。`Cancel` 支持优雅和立即两种模式。
 
 ---
@@ -254,12 +255,23 @@ graph, err := b.Build()
 ```go
 ctx := context.Background()
 
-// 直接创建（无 Manager）
+// 裸模式（默认）—— 非并发安全，并发写入音 panic
 m := sm.New("order-001", graph, sm.WithMetadata(OrderMeta{OrderID: "ORD-001"}))
+defer m.Close() // 裸模式是 no-op
 
-// 通过 Manager 创建（推荐）
+// 通过 Manager 创建（裸模式，默认）
 mgr := sm.NewManager(graph)
 m, err := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "ORD-001"}))
+
+// 通过 Manager 创建 Actor 模式（并发安全）
+mgr := sm.NewManager(graph, sm.WithActor[OrderMeta]())
+m, err := mgr.Create(ctx, "order-001")
+defer m.Close() // 停止事件循环 goroutine
+
+// 独立 Actor（封装裸模式机器）
+raw := sm.New("order-001", graph)
+a := sm.NewActor(raw)
+defer a.Close()
 ```
 
 ### 转换状态
@@ -279,28 +291,28 @@ err := m.TransitTo(ctx, "shipped", &report, "audit", "log")
 **`TransitTo` 内部执行顺序**：
 
 ```
-Phase 1 — Acquire & Validate（mu locked）：
-  1. acquireBusy(ctx) → busy=true 或可重入 或 ErrMachineBusy
+enterWrite() — 若有写入正在进行则 panic（类似 Go map）
+  1. 检查状态（必须是 Running）
   2. 检查 cancelPending → 为 true 则立即取消
   3. 查找到目标节点的 Transition
   4. 验证自操作名称
-  5. buildContext, mu.Unlock()
+  5. buildContext
+exitWrite()
 
-Phase 2 — 预提交执行（UNLOCKED）：
+预提交（无锁，任何失败即中止，不改变状态）：
   a. 按名称执行指定的自操作
-  b. 运行当前节点的 OnExit 钩子
+  b. 运行当前节点的 OnExit 钉子
   c. 依次执行 Transition Handler（若有；无则跳过）
-  （任何失败即中止，不改变状态）
 
-Phase 3 — 提交（mu locked）：
-  ━━━ 当前节点已更新 ━━━
+enterWrite()
+━━━ 当前节点已更新 ━━━
+exitWrite()
 
-Phase 4 — 后提交（UNLOCKED，不回滚）：
-  a. 运行目标节点的 OnEnter 钩子
+后提交（无锁，不回滚）：
+  a. 运行目标节点的 OnEnter 钉子
   b. 若目标为 NodeEnd → 标记 Completed，运行 OnMachineExit
 
-Phase 5 — 终结（mu locked → UNLOCKED）：
-  snapshot + releaseBusy + onPersist
+onPersist（最终 exitWrite 后调用）
 ```
 
 ### 执行自操作
@@ -355,6 +367,45 @@ m.CurrentNode() // 当前 NodeID
 m.State()       // MachineRunning | MachineCompleted | MachineCancelled
 m.IsCompleted() // bool
 ```
+
+---
+
+## 并发模式
+
+`go-statemachine` 提供两种模式，均实现 `Machine[T]` 接口：
+
+| 模式 | 类型 | 并发安全 | 适用场景 |
+|------|------|-------------|----------|
+| **裸模式** | `machine[T]` | 不安全—并发写入音 panic | 单 goroutine 或外部序列化访问 |
+| **Actor 模式** | `actor[T]` 封装 `machine[T]` | 安全—写入通过 goroutine + channel 序列化 | 多 goroutine 共享访问 |
+
+### 裸模式（默认）
+
+```go
+m := sm.New("order-001", graph)
+// 在单个 goroutine 中使用，或外部序列化访问。
+// 并发写入类似 map 并发写入一样 panic。
+m.TransitTo(ctx, "paid", nil)
+defer m.Close() // 裸模式是 no-op
+```
+
+### Actor 模式
+
+```go
+// 通过 Manager 选项（推荐，适合共享机器）：
+mgr := sm.NewManager(graph, sm.WithActor[OrderMeta]())
+m, _ := mgr.Create(ctx, "order-001")
+defer m.Close() // 停止事件循环 goroutine
+
+// 独立封装（包装任意裸模式机器）：
+raw := sm.New("order-001", graph)
+a := sm.NewActor(raw)
+defer a.Close()
+
+a.TransitTo(ctx, "paid", nil) // 如分多个 goroutine 安全可用
+```
+
+读操作（`CurrentNode`、`State`、`IsCompleted`、`Snapshot`）在 Actor 模式下始终通过 `atomic.Value` 无锁读取。
 
 ---
 
@@ -430,7 +481,7 @@ m, err := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "001"}
 m, ok := mgr.Get("order-001")
 err := mgr.Cancel(ctx, "order-001", true)
 err := mgr.ForceState(ctx, "order-001", "paid")
-mgr.Range(func(key string, m *sm.Machine[OrderMeta]) bool {
+mgr.Range(func(key string, m sm.Machine[OrderMeta]) bool {
     return true
 })
 ```
@@ -547,7 +598,6 @@ type Snapshot[T any] struct {
 | 错误 | 描述 |
 |------|------|
 | `ErrMachineNotRunning` | 对已完成或已取消的机器执行操作 |
-| `ErrMachineBusy` | 该机器正在执行另一个操作（外部并发调用） |
 | `ErrNoTransition` | 当前节点到目标节点没有 Transition |
 | `ErrSelfActionNotFound` | 当前节点上未找到指定名称的自操作 |
 | `ErrCancelPending` | `TransitTo` 检测到挂起的取消并完成了取消操作 |
@@ -679,22 +729,25 @@ func main() {
 ## 架构
 
 ```
-┌────────────────────────────────────────────────────────┐
-│                      Manager[T]                        │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐ │
-│  │ Machine[T] #1 │  │ Machine[T] #2 │  │ Machine[T] #N │ │
-│  │  key="ord-1"  │  │  key="ord-2"  │  │  key="ord-N"  │ │
-│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘ │
-│         └──────────────────┼──────────────────┘         │
-│                     ┌──────┴──────┐                     │
-│                     │  Graph[T]   │ （共享、不可变）      │
-│                     └─────────────┘                     │
-│         ┌──────────────────────────────────┐            │
-│         │      Store[T]（可选）             │            │
-│         │  Save / Load / Delete / ListAll  │            │
-│         │  （均接受 context.Context）       │            │
-│         └──────────────────────────────────┘            │
-└────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────┐
+│                       Manager[T]                           │
+│  ┌──────────────────┐  ┌──────────────────┐               │
+│  │   actor[T] #1    │  │   machine[T] #2  │  ...          │
+│  │ (WithActor 选项) │  │ （裸模式，默认）   │               │
+│  │ ┌──────────────┐ │  └──────────┬───────┘               │
+│  │ │  machine[T]  │ │             │                        │
+│  │ └──────┬───────┘ │             │                        │
+│  └────────┼─────────┘             │                        │
+│           └───────────────────────┘                        │
+│       均实现 Machine[T] 接口                                   │
+│                     ┌─────────────┐                        │
+│                     │  Graph[T]   │ （共享、不可变）            │
+│                     └─────────────┘                        │
+│         ┌──────────────────────────────────┐               │
+│         │      Store[T]（可选）             │               │
+│         │  Save / Load / Delete / ListAll  │               │
+│         └──────────────────────────────────┘               │
+└────────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -710,7 +763,7 @@ func main() {
 | Gin 风格闭包 | 符合人体工学的 Builder API。有作用域的节点/组配置。 |
 | 构建期 BFS 验证 | 在创建任何机器之前捕获孤立节点和死胡同。 |
 | 预/后提交分离 | 明确契约：预提交可安全重试，后提交可能需要补偿。 |
-| Split-Phase Locking | `mu` 仅保护字段读写；`busy` + context-based ownership 序列化执行树。结构性消除跨 Machine 死锁。 |
+| 裸结构体 + Actor 插件 | 裸 `machine[T]` 并发写入时 panic（类似 Go map）。`actor[T]` 通过 goroutine + channel 封装实现并发安全访问。两者均实现 `Machine[T]`。热路径无 mutex。 |
 | 公开 `Graph.Node()` 深拷贝 | 外部调用者无法修改共享图。 |
 | Manager 终态自动清理 | 终态机器从 map 移除并从 Store 删除。 |
 
@@ -759,9 +812,11 @@ func main() {
 | `m.TransitTo(ctx, target, event, selfActions...)` | 驱动转换 |
 | `m.RunSelf(ctx, name, event)` | 执行命名自操作 |
 | `m.Cancel(ctx, force)` | 取消机器 |
-| `m.ForceState(ctx, node)` | 跳转到任意节点（busy 时返回 `ErrMachineBusy`） |
+| `m.ForceState(ctx, node)` | 跳转到任意节点，绕过所有图规则 |
 | `m.BuildContext(ctx, event)` | 构建执行上下文 |
-| `m.SetOnPersist(fn)` | 设置持久化回调 |
+| `m.Close()` | 释放资源；裸模式为 no-op，Actor 模式停止事件循环 goroutine |
+| `NewActor[T](m)` | 将裸 `Machine[T]` 封装为并发安全的 Actor |
+| `WithOnPersist[T](fn)` | 独立选项：设置持久化回调 |
 
 ### Manager
 
@@ -769,6 +824,7 @@ func main() {
 |------|------|
 | `NewManager[T](graph, opts...)` | 创建 Manager |
 | `WithStore[T](store)` | Manager 选项：启用持久化 |
+| `WithActor[T]()` | Manager 选项：将所有机器封装为 Actor（并发安全） |
 | `mgr.Create(ctx, key, opts...)` | 创建并注册新机器 |
 | `mgr.Get(key)` | 按 key 获取机器 |
 | `mgr.Range(fn)` | 遍历当前机器快照；`fn` 返回 `false` 可提前停止 |

@@ -1,0 +1,171 @@
+package statemachine
+
+import (
+	"context"
+	"sync/atomic"
+)
+
+// op is a serialized operation sent to the actor's event loop.
+type op struct {
+	fn   func()
+	done chan struct{}
+}
+
+// actor is the concurrency-safe Machine[T] implementation.
+// All mutations are serialized through a goroutine + unbuffered channel.
+// Reads are lock-free via atomic snapshot.
+// Unexported; created via NewActor().
+type actor[T any] struct {
+	inner    *machine[T]
+	ops      chan op          // mutation mailbox (unbuffered)
+	quit     chan struct{}    // Close() signal
+	done     chan struct{}    // event loop exit signal
+	ctxKey   *struct{}        // per-instance context.Value key for reentry detection
+	closed   atomic.Int32     // 0=running 1=closed
+	snapshot atomic.Value     // stores Snapshot[T], updated after each op
+}
+
+// newActor wraps a bare machine in an actor (internal, for Manager use).
+func newActor[T any](m *machine[T]) *actor[T] {
+	a := &actor[T]{
+		inner:  m,
+		ops:    make(chan op),
+		quit:   make(chan struct{}),
+		done:   make(chan struct{}),
+		ctxKey: new(struct{}),
+	}
+	a.snapshot.Store(m.snapshot())
+	go a.loop()
+	return a
+}
+
+// NewActor wraps a bare Machine in a concurrency-safe Actor.
+// Starts the event loop goroutine. Stores initial snapshot for immediate read availability.
+// m must be a bare instance returned by New() or FromSnapshot().
+func NewActor[T any](m Machine[T]) Machine[T] {
+	return newActor(m.(*machine[T]))
+}
+
+// loop is the actor's event loop. Processes ops sequentially.
+func (a *actor[T]) loop() {
+	defer close(a.done)
+	for {
+		select {
+		case o := <-a.ops:
+			o.fn()
+			a.snapshot.Store(a.inner.snapshot())
+			close(o.done)
+			if a.inner.isTerminal() {
+				a.closed.Store(1)
+				return
+			}
+		case <-a.quit:
+			a.closed.Store(1)
+			return
+		}
+	}
+}
+
+// send serializes a mutation through the event loop.
+// Handles reentry (same execution chain) and closed state.
+func (a *actor[T]) send(ctx context.Context, fn func(context.Context) error) error {
+	// Reentry: same execution chain → direct call, skip channel and writing detection
+	if ctx.Value(a.ctxKey) != nil {
+		return fn(ctx)
+	}
+
+	// Closed: all mutations return ErrMachineNotRunning
+	if a.closed.Load() == 1 {
+		return ErrMachineNotRunning
+	}
+
+	// Inject ownership token and serialize through channel
+	enrichedCtx := context.WithValue(ctx, a.ctxKey, struct{}{})
+	errCh := make(chan error, 1)
+	d := make(chan struct{})
+
+	select {
+	case a.ops <- op{
+		fn:   func() { errCh <- fn(enrichedCtx) },
+		done: d,
+	}:
+		select {
+		case err := <-errCh:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-a.done:
+		return ErrMachineNotRunning
+	}
+}
+
+func (a *actor[T]) ID() string {
+	return a.inner.id // immutable
+}
+
+func (a *actor[T]) CurrentNode() NodeID {
+	return a.snapshot.Load().(Snapshot[T]).CurrentNode
+}
+
+func (a *actor[T]) State() MachineState {
+	return a.snapshot.Load().(Snapshot[T]).State
+}
+
+func (a *actor[T]) IsCompleted() bool {
+	return a.snapshot.Load().(Snapshot[T]).State == MachineCompleted
+}
+
+func (a *actor[T]) Snapshot() Snapshot[T] {
+	return a.snapshot.Load().(Snapshot[T])
+}
+
+func (a *actor[T]) BuildContext(ctx context.Context, event any) Context[T] {
+	snap := a.snapshot.Load().(Snapshot[T])
+	return Context[T]{
+		Context:     ctx,
+		MachineID:   snap.MachineID,
+		CurrentNode: snap.CurrentNode,
+		State:       snap.State,
+		Metadata:    snap.Metadata,
+		Event:       event,
+	}
+}
+
+func (a *actor[T]) TransitTo(ctx context.Context, target NodeID, event any, selfActions ...string) error {
+	return a.send(ctx, func(ctx context.Context) error {
+		return a.inner.doTransitTo(ctx, target, event, selfActions...)
+	})
+}
+
+func (a *actor[T]) RunSelf(ctx context.Context, name string, event any) error {
+	return a.send(ctx, func(ctx context.Context) error {
+		return a.inner.doRunSelf(ctx, name, event)
+	})
+}
+
+func (a *actor[T]) Cancel(ctx context.Context, force bool) error {
+	return a.send(ctx, func(ctx context.Context) error {
+		return a.inner.doCancel(ctx, force)
+	})
+}
+
+func (a *actor[T]) ForceState(ctx context.Context, targetNode NodeID) error {
+	return a.send(ctx, func(ctx context.Context) error {
+		return a.inner.doForceState(ctx, targetNode)
+	})
+}
+
+// Close stops the event loop and waits for it to exit.
+// After Close, all mutations return ErrMachineNotRunning.
+// Reads return the last known state from the atomic snapshot.
+func (a *actor[T]) Close() error {
+	if !a.closed.CompareAndSwap(0, 1) {
+		return nil // already closed
+	}
+	close(a.quit)
+	<-a.done
+	return nil
+}

@@ -3,27 +3,30 @@ package statemachine
 import (
 	"context"
 	"fmt"
-	"sync"
+	"sync/atomic"
 )
 
-// Option configures a Machine at creation time.
-type Option[T any] func(*Machine[T])
+// Option configures a machine at creation time.
+type Option[T any] func(*machine[T])
 
 // WithMetadata attaches business metadata to the machine instance.
 func WithMetadata[T any](md T) Option[T] {
-	return func(m *Machine[T]) {
+	return func(m *machine[T]) {
 		m.metadata = md
 	}
 }
 
-// Machine is a state machine instance that traverses a Graph.
-//
-// Concurrency: Split-Phase Locking with Context-Based Ownership.
-// mu protects field reads/writes (microsecond-level holds).
-// busy serializes entire operation trees (handler execution).
-// ctxKey enables reentrant calls within the same execution tree.
-// No user code (handlers, hooks) ever executes while mu is held.
-type Machine[T any] struct {
+// WithOnPersist sets the persistence callback (for standalone usage without Manager).
+func WithOnPersist[T any](fn func(context.Context, Snapshot[T]) error) Option[T] {
+	return func(m *machine[T]) {
+		m.onPersist = fn
+	}
+}
+
+// machine is the bare Machine[T] implementation, not concurrency-safe.
+// Concurrent access panics (same as Go map's hashWriting detection).
+// Unexported; created via New() or FromSnapshot().
+type machine[T any] struct {
 	id            string
 	graph         *Graph[T]
 	current       NodeID
@@ -31,19 +34,16 @@ type Machine[T any] struct {
 	cancelPending bool
 	metadata      T
 	onPersist     func(context.Context, Snapshot[T]) error
-	mu            sync.Mutex
-	busy          bool
-	ctxKey        *struct{} // per-instance context key for ownership token
+	writing       atomic.Uint32 // concurrent access detection (same as Go map hashWriting)
 }
 
-// New creates a new Machine instance at NodeStart.
-func New[T any](id string, g *Graph[T], opts ...Option[T]) *Machine[T] {
-	m := &Machine[T]{
+// newMachine creates a bare machine (internal, returns *machine for same-package use).
+func newMachine[T any](id string, g *Graph[T], opts ...Option[T]) *machine[T] {
+	m := &machine[T]{
 		id:      id,
 		graph:   g,
 		current: NodeStart,
 		state:   MachineRunning,
-		ctxKey:  new(struct{}),
 	}
 	for _, opt := range opts {
 		opt(m)
@@ -51,48 +51,69 @@ func New[T any](id string, g *Graph[T], opts ...Option[T]) *Machine[T] {
 	return m
 }
 
-// FromSnapshot restores a Machine from a persisted snapshot.
-func FromSnapshot[T any](g *Graph[T], snap Snapshot[T]) *Machine[T] {
-	return &Machine[T]{
+// New creates a bare machine instance at NodeStart, returning Machine[T] interface.
+// Concurrent access panics (same as Go map).
+func New[T any](id string, g *Graph[T], opts ...Option[T]) Machine[T] {
+	return newMachine(id, g, opts...)
+}
+
+// fromSnapshot restores a bare machine from snapshot (internal).
+func fromSnapshot[T any](g *Graph[T], snap Snapshot[T]) *machine[T] {
+	return &machine[T]{
 		id:            snap.MachineID,
 		graph:         g,
 		current:       snap.CurrentNode,
 		state:         snap.State,
 		cancelPending: snap.CancelPending,
 		metadata:      snap.Metadata,
-		ctxKey:        new(struct{}),
 	}
 }
 
-// SetOnPersist registers the persistence callback, injected by Manager.
-func (m *Machine[T]) SetOnPersist(fn func(context.Context, Snapshot[T]) error) {
-	m.onPersist = fn
+// FromSnapshot restores a machine from a persisted snapshot, returning Machine[T] interface.
+func FromSnapshot[T any](g *Graph[T], snap Snapshot[T]) Machine[T] {
+	return fromSnapshot(g, snap)
 }
 
-func (m *Machine[T]) ID() string {
-	return m.id
+// enterWrite starts a write operation. Panics on concurrent access.
+func (m *machine[T]) enterWrite() {
+	if !m.writing.CompareAndSwap(0, 1) {
+		panic("concurrent access to statemachine.Machine")
+	}
 }
 
-func (m *Machine[T]) CurrentNode() NodeID {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// exitWrite ends a write operation.
+func (m *machine[T]) exitWrite() {
+	m.writing.Store(0)
+}
+
+// checkRead panics if a write is in progress (concurrent read and write).
+func (m *machine[T]) checkRead() {
+	if m.writing.Load() != 0 {
+		panic("concurrent read and write on statemachine.Machine")
+	}
+}
+
+func (m *machine[T]) ID() string {
+	return m.id // immutable, no check needed
+}
+
+func (m *machine[T]) CurrentNode() NodeID {
+	m.checkRead()
 	return m.current
 }
 
-func (m *Machine[T]) State() MachineState {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *machine[T]) State() MachineState {
+	m.checkRead()
 	return m.state
 }
 
-func (m *Machine[T]) IsCompleted() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *machine[T]) IsCompleted() bool {
+	m.checkRead()
 	return m.state == MachineCompleted
 }
 
-// snapshot is the internal unlocked version; callers must hold m.mu.
-func (m *Machine[T]) snapshot() Snapshot[T] {
+// snapshot returns a serializable snapshot (internal, no read check).
+func (m *machine[T]) snapshot() Snapshot[T] {
 	return Snapshot[T]{
 		MachineID:     m.id,
 		CurrentNode:   m.current,
@@ -103,14 +124,13 @@ func (m *Machine[T]) snapshot() Snapshot[T] {
 }
 
 // Snapshot returns a serializable snapshot of the current machine state.
-func (m *Machine[T]) Snapshot() Snapshot[T] {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *machine[T]) Snapshot() Snapshot[T] {
+	m.checkRead()
 	return m.snapshot()
 }
 
-// buildContext is the internal unlocked version; callers must hold m.mu.
-func (m *Machine[T]) buildContext(ctx context.Context, event any) Context[T] {
+// buildContext builds an execution Context from current machine state (internal, no read check).
+func (m *machine[T]) buildContext(ctx context.Context, event any) Context[T] {
 	return Context[T]{
 		Context:     ctx,
 		MachineID:   m.id,
@@ -122,74 +142,48 @@ func (m *Machine[T]) buildContext(ctx context.Context, event any) Context[T] {
 }
 
 // BuildContext builds an execution Context from current machine state.
-func (m *Machine[T]) BuildContext(ctx context.Context, event any) Context[T] {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *machine[T]) BuildContext(ctx context.Context, event any) Context[T] {
+	m.checkRead()
 	return m.buildContext(ctx, event)
 }
 
-// acquireBusy attempts to acquire execution ownership. Caller must hold mu.
-// Same call-chain (reentrant via context token): allowed, non-root.
-// External concurrent caller when busy: rejected.
-// First acquisition: sets busy=true, enriches ctx with ownership token.
-func (m *Machine[T]) acquireBusy(ctx context.Context) (context.Context, bool, bool) {
-	if ctx.Value(m.ctxKey) != nil {
-		return ctx, false, true // reentrant
-	}
-	if m.busy {
-		return ctx, false, false // rejected
-	}
-	m.busy = true
-	return context.WithValue(ctx, m.ctxKey, struct{}{}), true, true
+// isTerminal returns true if the machine is in a terminal state.
+func (m *machine[T]) isTerminal() bool {
+	return m.state == MachineCompleted || m.state == MachineCancelled
 }
 
-// releaseBusy releases execution ownership. Caller must hold mu.
-func (m *Machine[T]) releaseBusy() {
-	m.busy = false
+// Close is a no-op for bare machine. Implements Machine[T].
+func (m *machine[T]) Close() error {
+	return nil
 }
 
 // TransitTo drives the machine to transit to the target node.
-// event is per-call transient data available to all handlers and hooks via ctx.Event; pass nil if unused.
-//
-// Split-phase execution: mu is only held during field access, never during handler/hook execution.
-// The busy flag serializes operations; context-based ownership allows reentrant calls.
-func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, event any, selfActions ...string) error {
-	// ── Phase 1: Acquire & Validate (mu locked) ──────────────────────────
-	m.mu.Lock()
+// Public shell: enterWrite + doTransitTo + exitWrite.
+func (m *machine[T]) TransitTo(ctx context.Context, target NodeID, event any, selfActions ...string) error {
+	m.enterWrite()
+	defer m.exitWrite()
+	return m.doTransitTo(ctx, target, event, selfActions...)
+}
 
-	enrichedCtx, isRoot, ok := m.acquireBusy(ctx)
-	if !ok {
-		m.mu.Unlock()
-		return ErrMachineBusy
-	}
-
+// doTransitTo is the actual transition logic. No writing check.
+// Actor calls this directly (same package access).
+func (m *machine[T]) doTransitTo(ctx context.Context, target NodeID, event any, selfActions ...string) error {
+	// ── 1. State validation ──
 	if m.state != MachineRunning {
-		if isRoot {
-			m.releaseBusy()
-		}
-		m.mu.Unlock()
 		return ErrMachineNotRunning
 	}
-
 	if m.cancelPending {
 		m.state = MachineCancelled
 		m.cancelPending = false
-		smCtx := m.buildContext(enrichedCtx, event)
-		m.mu.Unlock()
-
+		smCtx := m.buildContext(ctx, event)
 		var postErr error
 		if m.graph.OnMachineExit() != nil {
 			if err := m.graph.OnMachineExit()(smCtx); err != nil {
 				postErr = fmt.Errorf("%w: %w", ErrOnMachineExitFailed, err)
 			}
 		}
-		m.mu.Lock()
-		snap := m.snapshot()
-		if isRoot {
-			m.releaseBusy()
-		}
-		m.mu.Unlock()
 		if m.onPersist != nil {
+			snap := m.snapshot()
 			if err := m.onPersist(ctx, snap); err != nil && postErr == nil {
 				postErr = fmt.Errorf("%w: %w", ErrStoreFailure, err)
 			}
@@ -200,8 +194,8 @@ func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, event any, se
 		return ErrCancelPending
 	}
 
+	// ── 2. Lookup and validate ──
 	node := m.graph.node(m.current)
-
 	var trans *TransitionDef[T]
 	for i := range node.Transitions {
 		if node.Transitions[i].Target == target {
@@ -210,62 +204,34 @@ func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, event any, se
 		}
 	}
 	if trans == nil {
-		if isRoot {
-			m.releaseBusy()
-		}
-		m.mu.Unlock()
 		return ErrNoTransition
 	}
-
 	for _, name := range selfActions {
-		if _, exists := node.SelfActions[name]; !exists {
-			if isRoot {
-				m.releaseBusy()
-			}
-			m.mu.Unlock()
+		if _, ok := node.SelfActions[name]; !ok {
 			return fmt.Errorf("%w: %s", ErrSelfActionNotFound, name)
 		}
 	}
 
-	smCtx := m.buildContext(enrichedCtx, event)
-	m.mu.Unlock()
+	smCtx := m.buildContext(ctx, event)
 
-	// ── Phase 2: Pre-commit Execution (UNLOCKED) ────────────────────────
+	// ── 3. Pre-commit execution ──
 	for _, name := range selfActions {
 		if err := node.SelfActions[name].Execute(smCtx); err != nil {
-			if isRoot {
-				m.mu.Lock()
-				m.releaseBusy()
-				m.mu.Unlock()
-			}
 			return err
 		}
 	}
-
 	for _, hook := range node.OnExit {
 		if err := hook(smCtx); err != nil {
-			if isRoot {
-				m.mu.Lock()
-				m.releaseBusy()
-				m.mu.Unlock()
-			}
 			return err
 		}
 	}
-
 	for _, h := range trans.Handlers {
 		if err := h.Execute(smCtx); err != nil {
-			if isRoot {
-				m.mu.Lock()
-				m.releaseBusy()
-				m.mu.Unlock()
-			}
 			return err
 		}
 	}
 
-	// ── Phase 3: Commit (mu locked) ─────────────────────────────────────
-	m.mu.Lock()
+	// ── 4. Commit ──
 	m.current = target
 	smCtx.CurrentNode = target
 	completed := target == NodeEnd
@@ -273,11 +239,9 @@ func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, event any, se
 		m.state = MachineCompleted
 		smCtx.State = MachineCompleted
 	}
-	m.mu.Unlock()
 
-	// ── Phase 4: Post-commit Execution (UNLOCKED) ───────────────────────
+	// ── 5. Post-commit execution ──
 	var postErr error
-
 	targetNode := m.graph.node(target)
 	for _, hook := range targetNode.OnEnter {
 		if err := hook(smCtx); err != nil {
@@ -285,22 +249,15 @@ func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, event any, se
 			break
 		}
 	}
-
 	if completed && m.graph.OnMachineExit() != nil {
 		if err := m.graph.OnMachineExit()(smCtx); err != nil && postErr == nil {
 			postErr = fmt.Errorf("%w: %w", ErrOnMachineExitFailed, err)
 		}
 	}
 
-	// ── Phase 5: Finalize ───────────────────────────────────────────────
-	m.mu.Lock()
-	snap := m.snapshot()
-	if isRoot {
-		m.releaseBusy()
-	}
-	m.mu.Unlock()
-
+	// ── 6. Persist ──
 	if m.onPersist != nil {
+		snap := m.snapshot()
 		if err := m.onPersist(ctx, snap); err != nil && postErr == nil {
 			postErr = fmt.Errorf("%w: %w", ErrStoreFailure, err)
 		}
@@ -310,68 +267,45 @@ func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, event any, se
 }
 
 // RunSelf executes the named self-action on the current node.
-// event is per-call transient data available to the handler via ctx.Event; pass nil if unused.
-func (m *Machine[T]) RunSelf(ctx context.Context, name string, event any) error {
-	// ── Phase 1: Acquire & Validate (mu locked) ──────────────────────────
-	m.mu.Lock()
+// Public shell: enterWrite + doRunSelf + exitWrite.
+func (m *machine[T]) RunSelf(ctx context.Context, name string, event any) error {
+	m.enterWrite()
+	defer m.exitWrite()
+	return m.doRunSelf(ctx, name, event)
+}
 
-	enrichedCtx, isRoot, ok := m.acquireBusy(ctx)
-	if !ok {
-		m.mu.Unlock()
-		return ErrMachineBusy
-	}
-
+// doRunSelf is the actual self-action logic. No writing check.
+func (m *machine[T]) doRunSelf(ctx context.Context, name string, event any) error {
 	if m.state != MachineRunning {
-		if isRoot {
-			m.releaseBusy()
-		}
-		m.mu.Unlock()
 		return ErrMachineNotRunning
 	}
-
 	node := m.graph.node(m.current)
 	handler, exists := node.SelfActions[name]
 	if !exists {
-		if isRoot {
-			m.releaseBusy()
-		}
-		m.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrSelfActionNotFound, name)
 	}
-
-	smCtx := m.buildContext(enrichedCtx, event)
-	m.mu.Unlock()
-
-	// ── Phase 2: Execute (UNLOCKED) ─────────────────────────────────────
-	err := handler.Execute(smCtx)
-
-	// ── Phase 3: Release ────────────────────────────────────────────────
-	if isRoot {
-		m.mu.Lock()
-		m.releaseBusy()
-		m.mu.Unlock()
-	}
-
-	return err
+	smCtx := m.buildContext(ctx, event)
+	return handler.Execute(smCtx)
 }
 
 // Cancel cancels the machine instance.
-// force=true when idle: immediate cancellation with OnMachineExit.
-// force=true when busy: degrades to cancelPending (takes effect after in-flight operation).
-// force=false: sets cancelPending, takes effect on next TransitTo.
-func (m *Machine[T]) Cancel(ctx context.Context, force bool) error {
-	m.mu.Lock()
+// Public shell: enterWrite + doCancel + exitWrite.
+func (m *machine[T]) Cancel(ctx context.Context, force bool) error {
+	m.enterWrite()
+	defer m.exitWrite()
+	return m.doCancel(ctx, force)
+}
 
+// doCancel is the actual cancel logic. No writing check.
+func (m *machine[T]) doCancel(ctx context.Context, force bool) error {
 	if m.state != MachineRunning {
-		m.mu.Unlock()
 		return ErrMachineNotRunning
 	}
 
 	if !force {
 		m.cancelPending = true
-		snap := m.snapshot()
-		m.mu.Unlock()
 		if m.onPersist != nil {
+			snap := m.snapshot()
 			if err := m.onPersist(ctx, snap); err != nil {
 				return fmt.Errorf("%w: %w", ErrStoreFailure, err)
 			}
@@ -379,36 +313,17 @@ func (m *Machine[T]) Cancel(ctx context.Context, force bool) error {
 		return nil
 	}
 
-	// force=true, but an operation is in flight — degrade to cancelPending
-	if m.busy {
-		m.cancelPending = true
-		snap := m.snapshot()
-		m.mu.Unlock()
-		if m.onPersist != nil {
-			if err := m.onPersist(ctx, snap); err != nil {
-				return fmt.Errorf("%w: %w", ErrStoreFailure, err)
-			}
-		}
-		return nil
-	}
-
-	// force=true, idle — immediate cancellation
+	// force=true — immediate cancellation
 	m.state = MachineCancelled
 	smCtx := m.buildContext(ctx, nil)
-	m.mu.Unlock()
-
 	var postErr error
 	if m.graph.OnMachineExit() != nil {
 		if err := m.graph.OnMachineExit()(smCtx); err != nil {
 			postErr = fmt.Errorf("%w: %w", ErrOnMachineExitFailed, err)
 		}
 	}
-
-	m.mu.Lock()
-	snap := m.snapshot()
-	m.mu.Unlock()
-
 	if m.onPersist != nil {
+		snap := m.snapshot()
 		if err := m.onPersist(ctx, snap); err != nil && postErr == nil {
 			postErr = fmt.Errorf("%w: %w", ErrStoreFailure, err)
 		}
@@ -417,16 +332,16 @@ func (m *Machine[T]) Cancel(ctx context.Context, force bool) error {
 }
 
 // ForceState overrides the machine to a specific node, bypassing graph rules.
-func (m *Machine[T]) ForceState(ctx context.Context, targetNode NodeID) error {
-	m.mu.Lock()
+// Public shell: enterWrite + doForceState + exitWrite.
+func (m *machine[T]) ForceState(ctx context.Context, targetNode NodeID) error {
+	m.enterWrite()
+	defer m.exitWrite()
+	return m.doForceState(ctx, targetNode)
+}
 
-	if m.busy {
-		m.mu.Unlock()
-		return ErrMachineBusy
-	}
-
+// doForceState is the actual force-state logic. No writing check.
+func (m *machine[T]) doForceState(ctx context.Context, targetNode NodeID) error {
 	if m.graph.node(targetNode) == nil {
-		m.mu.Unlock()
 		return ErrNodeNotFound
 	}
 
@@ -439,10 +354,8 @@ func (m *Machine[T]) ForceState(ctx context.Context, targetNode NodeID) error {
 		m.state = MachineRunning
 	}
 
-	snap := m.snapshot()
-	m.mu.Unlock()
-
 	if m.onPersist != nil {
+		snap := m.snapshot()
 		return m.onPersist(ctx, snap)
 	}
 	return nil

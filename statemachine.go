@@ -20,6 +20,30 @@ const (
 	MachineCancelled
 )
 
+// Machine is the state machine instance interface.
+// New() returns a bare implementation (concurrent access panics, same as Go map).
+// NewActor() returns a concurrency-safe Actor implementation.
+type Machine[T any] interface {
+	// Identity
+	ID() string
+
+	// Read state
+	CurrentNode() NodeID
+	State() MachineState
+	IsCompleted() bool
+	Snapshot() Snapshot[T]
+	BuildContext(ctx context.Context, event any) Context[T]
+
+	// Mutations
+	TransitTo(ctx context.Context, target NodeID, event any, selfActions ...string) error
+	RunSelf(ctx context.Context, name string, event any) error
+	Cancel(ctx context.Context, force bool) error
+	ForceState(ctx context.Context, targetNode NodeID) error
+
+	// Lifecycle
+	Close() error
+}
+
 // Context is the execution context passed to handlers and hooks.
 // It embeds context.Context for cancellation, deadlines, and value propagation.
 // T is the user-defined metadata type for compile-time type safety.

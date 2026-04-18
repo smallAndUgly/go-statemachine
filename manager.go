@@ -15,11 +15,22 @@ func WithStore[T any](s Store[T]) ManagerOption[T] {
 	}
 }
 
+// WithActor enables Actor mode. All machines created by the Manager are
+// automatically wrapped in an Actor for concurrency-safe access.
+func WithActor[T any]() ManagerOption[T] {
+	return func(mgr *Manager[T]) {
+		mgr.wrap = func(m *machine[T]) Machine[T] {
+			return newActor(m)
+		}
+	}
+}
+
 // Manager manages multiple Machine instances by key, with optional persistence.
 type Manager[T any] struct {
 	graph    *Graph[T]
-	machines map[string]*Machine[T]
+	machines map[string]Machine[T]
 	store    Store[T]
+	wrap     func(*machine[T]) Machine[T] // factory: bare returns *machine, Actor returns *actor
 	mu       sync.RWMutex
 }
 
@@ -27,7 +38,8 @@ type Manager[T any] struct {
 func NewManager[T any](g *Graph[T], opts ...ManagerOption[T]) *Manager[T] {
 	mgr := &Manager[T]{
 		graph:    g,
-		machines: make(map[string]*Machine[T]),
+		machines: make(map[string]Machine[T]),
+		wrap:     func(m *machine[T]) Machine[T] { return m }, // default: bare mode
 	}
 	for _, opt := range opts {
 		opt(mgr)
@@ -59,7 +71,7 @@ func (mgr *Manager[T]) persistCallback(key string) func(context.Context, Snapsho
 }
 
 // Create creates a new Machine instance with the given key.
-func (mgr *Manager[T]) Create(ctx context.Context, key string, opts ...Option[T]) (*Machine[T], error) {
+func (mgr *Manager[T]) Create(ctx context.Context, key string, opts ...Option[T]) (Machine[T], error) {
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
 
@@ -67,7 +79,7 @@ func (mgr *Manager[T]) Create(ctx context.Context, key string, opts ...Option[T]
 		return nil, ErrMachineExists
 	}
 
-	m := New(key, mgr.graph, opts...)
+	m := newMachine(key, mgr.graph, opts...)
 
 	if hook := mgr.graph.OnMachineEnter(); hook != nil {
 		if err := hook(m.buildContext(ctx, nil)); err != nil {
@@ -82,7 +94,7 @@ func (mgr *Manager[T]) Create(ctx context.Context, key string, opts ...Option[T]
 		}
 	}
 
-	m.SetOnPersist(mgr.persistCallback(key))
+	m.onPersist = mgr.persistCallback(key)
 
 	if mgr.store != nil {
 		if err := mgr.store.Save(ctx, key, m.snapshot()); err != nil {
@@ -90,12 +102,13 @@ func (mgr *Manager[T]) Create(ctx context.Context, key string, opts ...Option[T]
 		}
 	}
 
-	mgr.machines[key] = m
-	return m, nil
+	wrapped := mgr.wrap(m)
+	mgr.machines[key] = wrapped
+	return wrapped, nil
 }
 
 // Get retrieves a Machine by key.
-func (mgr *Manager[T]) Get(key string) (*Machine[T], bool) {
+func (mgr *Manager[T]) Get(key string) (Machine[T], bool) {
 	mgr.mu.RLock()
 	defer mgr.mu.RUnlock()
 	m, exists := mgr.machines[key]
@@ -147,9 +160,9 @@ func (mgr *Manager[T]) Recover(ctx context.Context) error {
 		if mgr.graph.node(snap.CurrentNode) == nil {
 			continue
 		}
-		m := FromSnapshot(mgr.graph, snap)
-		m.SetOnPersist(mgr.persistCallback(key))
-		mgr.machines[key] = m
+		m := fromSnapshot(mgr.graph, snap)
+		m.onPersist = mgr.persistCallback(key)
+		mgr.machines[key] = mgr.wrap(m)
 	}
 
 	return nil
@@ -159,11 +172,10 @@ func (mgr *Manager[T]) Recover(ctx context.Context) error {
 // fn returns false to stop early.
 // The machines map is snapshotted under a read lock before iteration,
 // so fn is free to call any Manager or Machine methods without risk of deadlock.
-// Machines added or removed after the snapshot is taken are not visible in this call.
-func (mgr *Manager[T]) Range(fn func(key string, m *Machine[T]) bool) {
+func (mgr *Manager[T]) Range(fn func(key string, m Machine[T]) bool) {
 	mgr.mu.RLock()
 	keys := make([]string, 0, len(mgr.machines))
-	machines := make([]*Machine[T], 0, len(mgr.machines))
+	machines := make([]Machine[T], 0, len(mgr.machines))
 	for k, v := range mgr.machines {
 		keys = append(keys, k)
 		machines = append(machines, v)

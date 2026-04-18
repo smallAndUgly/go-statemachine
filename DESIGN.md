@@ -8,6 +8,12 @@
 
 **节点可分组，同组节点共享截面与自执行行动。** 管理器支持持久化，崩溃后可恢复未完成的实例。
 
+### 并发策略：裸结构体 + Actor 插件
+
+核心状态机实例是**裸结构体**，内置并发访问检测——多 goroutine 无同步并发访问会直接 panic，和 Go 原生 `map` 行为一致。对于需要并发安全的场景，框架提供 **Actor 包装器**作为可选插件，通过 goroutine + channel 串行化所有变更操作，读操作通过原子快照无锁返回，对外暴露完全相同的接口。
+
+两层分离：状态机逻辑（图遍历、hook/handler 执行）与并发策略（串行化、重入检测）是独立的正交关注点，拆分后各自简洁、可独立测试。
+
 ---
 
 ## 核心概念
@@ -110,12 +116,12 @@
 ```
 go-statemachine/
 ├── go.mod
-├── main.go
-├── statemachine.go     // 核心类型：NodeID, Context, ActionHandler, Hook, Snapshot, 常量
+├── statemachine.go     // 核心类型：NodeID, MachineState, Machine 接口, Context, ActionHandler, Hook, Snapshot, 常量
 ├── node.go             // TransitionDef, NodeDef, GroupDef 定义
 ├── graph.go            // Graph 不可变有向图
 ├── builder.go          // Builder（Gin 风格闭包 API）
-├── machine.go          // Machine 实例核心逻辑
+├── machine.go          // machine 裸结构体（非并发安全）
+├── actor.go            // actor 包装器（并发安全，可选插件）
 ├── manager.go          // Manager：key → Machine 映射管理 + Store 接口
 ├── store.go            // Store 持久化接口
 ├── errors.go           // 所有错误定义
@@ -143,6 +149,39 @@ const (
     NodeStart NodeID = "__start__"
     NodeEnd   NodeID = "__end__"
 )
+```
+
+### Machine 接口
+
+`Machine[T]` 是状态机实例的**操作接口**。所有用户代码通过此接口与状态机交互。
+裸实现 `*machine[T]`（非并发安全）和 Actor 包装 `*actor[T]`（并发安全）均实现此接口。
+
+接口是使 Manager 能透明管理两种实现的关键——Manager.Create/Get 返回 `Machine[T]`，用户代码无需关心底层是裸实例还是 Actor。
+
+```go
+// Machine 是状态机实例的操作接口。
+// New() 返回裸实现，并发访问直接 panic（同 Go map）。
+// NewActor() 返回并发安全的 Actor 实现。
+type Machine[T any] interface {
+    // 身份
+    ID() string
+
+    // 读取状态
+    CurrentNode() NodeID
+    State() MachineState
+    IsCompleted() bool
+    Snapshot() Snapshot[T]
+    BuildContext(ctx context.Context, event any) Context[T]
+
+    // 变更操作
+    TransitTo(ctx context.Context, target NodeID, event any, selfActions ...string) error
+    RunSelf(ctx context.Context, name string, event any) error
+    Cancel(ctx context.Context, force bool) error
+    ForceState(ctx context.Context, targetNode NodeID) error
+
+    // 生命周期
+    Close() error // 释放资源；裸实现为 no-op，Actor 停止 event loop。关闭后变更返回 ErrMachineNotRunning
+}
 ```
 
 ### Handler 接口
@@ -216,7 +255,9 @@ type Graph[T any] struct {
 }
 ```
 
-### 状态机实例
+### 裸状态机实例（machine）
+
+`machine[T]` 是 Machine 接口的裸实现。**内置并发访问检测**，和 Go 原生 `map` 的 `hashWriting` 标志机制相同——并发访问直接 panic，不是返回 error。单 goroutine 顺序调用时，这是最简单、最高效的形式。
 
 ```go
 type MachineState int
@@ -227,17 +268,48 @@ const (
     MachineCancelled
 )
 
-type Machine[T any] struct {
+// machine 是 Machine[T] 接口的裸实现，非并发安全。
+// 未导出，通过 New() 构造函数创建，返回 Machine[T] 接口。
+type machine[T any] struct {
     id            string
     graph         *Graph[T]
     current       NodeID
     state         MachineState
     cancelPending bool
     metadata      T
-    onPersist     func(context.Context, Snapshot[T]) error // Manager 注入的持久化回调
-    mu            sync.Mutex
-    busy          bool       // 执行序列化标志
-    ctxKey        *struct{}  // 每实例唯一，context.Value 所有权令牌键
+    onPersist     func(context.Context, Snapshot[T]) error
+    writing       atomic.Uint32  // 并发访问检测（同 Go map 的 hashWriting）
+}
+```
+
+**对比当前设计变更的字段：**
+
+| 字段 | 变更 | 说明 |
+|----------|--------|----------|
+| `mu sync.Mutex` | 移除 | 裸结构体无需同步原语 |
+| `busy bool` | 替换为 `writing atomic.Uint32` | 旧 `busy` 返回 `ErrMachineBusy`（民主协商）；新 `writing` 直接 panic（和 map 一样诚实——并发访问裸结构体是 bug，不是“繁忙”） |
+| `ctxKey *struct{}` | 移至 Actor 层 | 重入检测是并发层职责 |
+
+### Actor 包装器（actor）
+
+`actor[T]` 是 Machine 接口的并发安全实现。内部持有一个 `*machine[T]` 和一个 event loop goroutine，所有操作通过 channel 串行化，消除并发冲突。
+
+```go
+// actor 是 Machine[T] 接口的并发安全实现。
+// 未导出，通过 NewActor() 构造函数创建，返回 Machine[T] 接口。
+type actor[T any] struct {
+    inner  *machine[T]
+    ops      chan op          // 变更操作信箱（unbuffered）
+    quit     chan struct{}    // Close 信号
+    done     chan struct{}    // event loop 退出信号
+    ctxKey   *struct{}        // 每实例唯一，context.Value 重入检测键
+    closed   atomic.Int32     // 0=运行中 1=已关闭
+    snapshot atomic.Value     // 存储 Snapshot[T]，read 方法从此处无锁读取
+}
+
+type op struct {
+    fn   func()
+    done chan struct{}
 }
 ```
 
@@ -269,11 +341,14 @@ type Store[T any] interface {
 
 ### 管理器
 
+Manager 通过 `wrap` 工厂函数决定并发策略。默认返回裸实例；配置 `WithActor()` 后返回 Actor 包装。Manager 对外统一返回 `Machine[T]` 接口，调用方无感知。
+
 ```go
 type Manager[T any] struct {
     graph    *Graph[T]
-    machines map[string]*Machine[T]
-    store    Store[T]       // 可选，nil 表示不持久化
+    machines map[string]Machine[T]                // Machine 接口，可能是裸实例或 Actor
+    store    Store[T]                             // 可选，nil 表示不持久化
+    wrap     func(*machine[T]) Machine[T]         // 工厂：裸模式返回 *machine，Actor 模式返回 *actor
     mu       sync.RWMutex
 }
 ```
@@ -375,63 +450,108 @@ NodeDef[OrderMeta]{
 ```go
 ctx := context.Background()
 
-// 创建实例（从 NodeStart 开始）
-m, err := mgr.Create(ctx, "order-123",
-    WithMetadata(OrderMeta{OrderID: "123"}),
+// ── 裸模式（默认）──────────────────────────────────
+// 返回 Machine[T] 接口，底层是 *machine[T]，非并发安全。
+m := statemachine.New[OrderMeta]("order-123",
+    g,
+    statemachine.WithMetadata(OrderMeta{OrderID: "123"}),
 )
+defer m.Close() // no-op，但保持 defer Close 的习惯
 
-// 外部驱动状态转移（所有运行时方法第一个参数为 context.Context）
 m.TransitTo(ctx, "created", nil)   // __start__ → created
 m.TransitTo(ctx, "paid", nil)      // created → paid
 m.TransitTo(ctx, "shipped", nil)   // paid → shipped
-m.TransitTo(ctx, NodeEnd, nil)     // shipped → __end__ (completed)
+m.TransitTo(ctx, sm.NodeEnd, nil)  // shipped → __end__ (completed)
+
+// ── Actor 模式（并发安全）────────────────────────────
+// 先创建裸实例，再用 NewActor 包装。
+raw := statemachine.New[OrderMeta]("order-456", g)
+a := statemachine.NewActor(raw)    // 启动 event loop goroutine
+defer a.Close()                     // 停止 event loop
+
+// 多个 goroutine 可安全并发调用
+a.TransitTo(ctx, "created", nil)   // 串行化执行
+a.RunSelf(ctx, "audit", nil)       // 排队等待
+
+// ── 通过 Manager（推荐）───────────────────────────────
+// Manager 统一管理创建、持久化、Actor 包装。
+mgr := statemachine.NewManager(g, statemachine.WithActor[OrderMeta]())
+m, _ := mgr.Create(ctx, "order-789",
+    statemachine.WithMetadata(OrderMeta{OrderID: "789"}),
+)
+// m 是 Machine[T] 接口，底层自动包装为 Actor
+m.TransitTo(ctx, "created", nil) // 并发安全
 ```
 
 ### 对外暴露接口
 
-#### 1. 状态转移（外部驱动）
+#### 1. 构造函数
+
+```go
+// New 创建裸状态机实例（Machine[T] 接口），从 NodeStart 开始。非并发安全。
+func New[T any](id string, g *Graph[T], opts ...Option[T]) Machine[T]
+
+// NewActor 将裸实例包装为并发安全的 Actor。启动 event loop goroutine。
+// 构造时存储初始快照到 atomic.Value，确保 read 方法立即可用。
+// m 必须是 New() 或 FromSnapshot() 返回的裸实例。
+func NewActor[T any](m Machine[T]) Machine[T]
+
+// FromSnapshot 从快照恢复裸实例。
+func FromSnapshot[T any](g *Graph[T], snap Snapshot[T]) Machine[T]
+```
+
+#### 2. 状态转移（外部驱动）
 
 ```go
 // TransitTo 外部驱动状态转移到目标节点
 // ctx: Go 标准上下文，支持取消和超时
 // event: 单次调用瞬态数据，通过 ctx.Event 传递给所有 handler/hook；不需要时传 nil
 // selfActions: 可选，指定在转移前执行的自执行行动名称
-func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, event any, selfActions ...string) error
+func TransitTo(ctx context.Context, target NodeID, event any, selfActions ...string) error
 ```
 
-#### 2. 自执行行动
+#### 3. 自执行行动
 
 ```go
 // RunSelf 触发当前节点上指定名称的自执行行动
 // event: 单次调用瞬态数据，通过 ctx.Event 传递；不需要时传 nil
-func (m *Machine[T]) RunSelf(ctx context.Context, name string, event any) error
+func RunSelf(ctx context.Context, name string, event any) error
 ```
 
-#### 3. 取消
+#### 4. 取消
 
 ```go
 // Cancel 取消状态机实例
 // force=true: 立即设为 Cancelled，触发 OnMachineExit
 // force=false: 设置 cancelPending 标记，下一次 TransitTo 时生效
-func (m *Machine[T]) Cancel(ctx context.Context, force bool) error
+func Cancel(ctx context.Context, force bool) error
 ```
 
-#### 4. 状态校正
+#### 5. 状态校正
 
 ```go
 // ForceState 强制校正到指定节点，绕过图规则，不执行 Hook/Handler
 // 清除 cancelPending。targetNode 必须是图中存在的节点
-func (m *Machine[T]) ForceState(ctx context.Context, targetNode NodeID) error
+func ForceState(ctx context.Context, targetNode NodeID) error
 ```
 
-#### 5. 查询
+#### 6. 查询
 
 ```go
-func (m *Machine[T]) ID() string
-func (m *Machine[T]) CurrentNode() NodeID
-func (m *Machine[T]) State() MachineState
-func (m *Machine[T]) IsCompleted() bool
-func (m *Machine[T]) BuildContext(ctx context.Context, event any) Context[T]
+func ID() string
+func CurrentNode() NodeID
+func State() MachineState
+func IsCompleted() bool
+func Snapshot() Snapshot[T]
+func BuildContext(ctx context.Context, event any) Context[T]
+```
+
+#### 7. 生命周期
+
+```go
+// Close 释放资源。裸实例为 no-op；Actor 停止 event loop 并等待退出。
+// 已关闭的 Actor：变更方法一律返回 ErrMachineNotRunning；读方法从原子快照返回最后已知状态。
+func Close() error
 ```
 
 ### Manager 接口
@@ -441,31 +561,52 @@ func NewManager[T any](g *Graph[T], opts ...ManagerOption[T]) *Manager[T]
 
 type ManagerOption[T any] func(*Manager[T])
 
+// WithStore 启用持久化。
 func WithStore[T any](s Store[T]) ManagerOption[T]
 
-type Option[T any] func(*Machine[T])
+// WithActor 启用 Actor 模式，所有通过 Manager 创建的实例自动包装为 Actor。
+func WithActor[T any]() ManagerOption[T]
+
+type Option[T any] func(*machine[T])
 
 func WithMetadata[T any](m T) Option[T]
 
-// Create 创建状态机实例，以 key 标识，从 NodeStart 开始
-func (mgr *Manager[T]) Create(ctx context.Context, key string, opts ...Option[T]) (*Machine[T], error)
+// WithOnPersist 设置持久化回调（仅用于无 Manager 的独立使用场景）。
+func WithOnPersist[T any](fn func(context.Context, Snapshot[T]) error) Option[T]
 
-func (mgr *Manager[T]) Get(key string) (*Machine[T], bool)
+// Create 创建状态机实例，返回 Machine[T] 接口。
+// 裸模式返回 *machine[T]；Actor 模式返回 *actor[T]。调用方无感知。
+func (mgr *Manager[T]) Create(ctx context.Context, key string, opts ...Option[T]) (Machine[T], error)
+
+// Get 查询实例，返回 Machine[T] 接口。
+func (mgr *Manager[T]) Get(key string) (Machine[T], bool)
 
 func (mgr *Manager[T]) Cancel(ctx context.Context, key string, force bool) error
 
+func (mgr *Manager[T]) ForceState(ctx context.Context, key string, targetNode NodeID) error
+
 func (mgr *Manager[T]) Recover(ctx context.Context) error
 
-func (mgr *Manager[T]) ForceState(ctx context.Context, key string, targetNode NodeID) error
+func (mgr *Manager[T]) Range(fn func(key string, m Machine[T]) bool)
 ```
 
 #### 取消机制
 
+**裸实例（无并发）：**
+
 | 模式 | 行为 |
 |------|------|
-| **强制取消（idle）** | 立即 state = Cancelled → OnMachineExit → onPersist（从 map 移除 + 删除快照），返回 post-commit 错误。后续 TransitTo/RunSelf 返回 ErrMachineNotRunning |
-| **强制取消（busy）** | 退化为 cancelPending。in-flight 操作完成后，下次 TransitTo 生效 |
-| **非强制取消** | 设置 `cancelPending` 标记并持久化。下一次 TransitTo 时触发：state = Cancelled → OnMachineExit → onPersist（从 map 移除 + 删除快照）→ 返回 post-commit 错误或 ErrCancelPending |
+| **强制取消** | 立即 state = Cancelled → OnMachineExit → persist |
+| **非强制取消** | 设置 `cancelPending` 标记。下次 TransitTo 触发 |
+
+**Actor 模式（并发安全）：**
+
+| 模式 | 行为 |
+|------|------|
+| **强制取消** | Cancel 操作排队进入 channel。等待任何 in-flight 操作完成后立即执行取消。**force=true 永远意味着真正的强制取消**，不会退化为 cancelPending |
+| **非强制取消** | Cancel 操作排队进入 channel。执行时设置 `cancelPending` 标记 |
+
+**对比旧设计的改进：** 旧设计中 `Cancel(force=true)` 在 busy 时退化为 cancelPending，是一个语义泄漏。新设计中 Actor 串行化保证 force=true 始终立即生效——用户请求强制取消，就一定得到强制取消。
 
 ---
 
@@ -482,12 +623,12 @@ graph TB
         Node3 -->|Transition| NodeEndN["__end__"]
     end
 
-    Graph["Graph"] --> NewManager["NewManager(graph)"]
+    Graph["Graph"] --> NewManager["NewManager(graph, opts...)"]
     NewManager --> Manager
 
-    subgraph "Manager (key → Machine)"
-        Manager -->|"Create(ctx, 'id-1')"| M1["Machine-1\ncur=__start__"]
-        Manager -->|"Create(ctx, 'id-2')"| M2["Machine-2\ncur=__start__"]
+    subgraph "Manager (key → Machine[T] 接口)"
+        Manager -->|"Create(ctx, 'id-1')"| M1["Machine-1\n(裸 or Actor)"]
+        Manager -->|"Create(ctx, 'id-2')"| M2["Machine-2\n(裸 or Actor)"]
     end
 
     External["外部系统"] -->|"m.TransitTo(ctx, 'Node1')"| M1
@@ -495,51 +636,73 @@ graph TB
     External -->|"mgr.Cancel(ctx, 'id-2', force)"| Manager
 ```
 
-### 状态转移流程（TransitTo）
+### Machine 接口路由
+
+```mermaid
+graph LR
+    User["调用方"] -->|"m.TransitTo()"| MI{Machine 接口}
+    MI -->|裸模式| Bare["*machine[T]\n直接执行"]
+    MI -->|Actor 模式| Actor["*actor[T]\nchannel 串行化"]
+    Actor -->|"ops channel"| Loop["event loop goroutine"]
+    Loop -->|调用| Bare2["*machine[T]\n直接执行"]
+```
+
+### 状态转移流程（TransitTo · 裸实例）
+
+不再有 split-phase locking、acquireBusy/releaseBusy。纯线性执行流：
 
 ```mermaid
 flowchart TD
-    A["TransitTo(ctx, target, event, selfActions...)"] --> AB{"acquireBusy"}
-    AB -->|"busy 且非重入"| E0["❌ ErrMachineBusy"]
-    AB -->|ok| B{"Machine 状态\n== Running?"}
-    B -->|否| E1["releaseBusy\n❌ ErrMachineNotRunning"]
+    A["TransitTo(ctx, target, event, selfActions...)"] --> B{"state == Running?"}
+    B -->|否| E1["❌ ErrMachineNotRunning"]
     B -->|是| CP{"cancelPending?"}
-    CP -->|是| CPC["state = Cancelled\nmu.Unlock"]
-    CPC --> CPC2["OnMachineExit（UNLOCKED）\nsnapshot + releaseBusy + persist"]
-    CPC2 --> E4["返回 post-commit 错误\n或 ErrCancelPending"]
-    CP -->|否| C{"查找 Transition\n→ target"}
-    C -->|找不到| E2["releaseBusy\n❌ ErrNoTransition"]
-    C -->|找到| MU["buildContext\nmu.Unlock"]
-    MU --> SA{"Phase 2\n指定了 selfActions?"}
-    SA -->|是| SB["执行自执行行动（UNLOCKED）"]
-    SB -->|失败| E3["releaseIfRoot\n❌ 返回错误，状态不变"]
-    SB -->|成功| F
-    SA -->|否| F["执行 OnExit 截面（UNLOCKED）"]
-    F --> G{"Transition\n有 Handlers?"}
-    G -->|有| GH["执行 Handlers（UNLOCKED）"]
-    GH --> H
-    G -->|无| H
-    H["Phase 3: mu.Lock\ncurrent = target\nmu.Unlock"]
-    H --> I["Phase 4: OnEnter（UNLOCKED）"]
-    I --> J{"target == NodeEnd?"}
-    J -->|是| K["OnMachineExit（UNLOCKED）"]
-    K --> SN["Phase 5: snapshot\nreleaseBusy + persist"]
-    J -->|否| SNS["Phase 5: snapshot\nreleaseBusy + persist"]
+    CP -->|是| CPC["state = Cancelled\nOnMachineExit → persist"]
+    CPC --> E4["❌ ErrCancelPending"]
+    CP -->|否| C{"查找 Transition → target"}
+    C -->|找不到| E2["❌ ErrNoTransition"]
+    C -->|找到| D{"验证 selfActions 名称"}
+    D -->|无效| E3["❌ ErrSelfActionNotFound"]
+    D -->|有效| SA["执行 selfActions"]
+    SA -->|失败| F1["❌ 返回错误，状态不变"]
+    SA -->|成功| EXIT["执行 OnExit 截面"]
+    EXIT -->|失败| F2["❌ 返回错误，状态不变"]
+    EXIT -->|成功| HANDLER["执行 Transition Handlers"]
+    HANDLER -->|失败| F3["❌ 返回错误，状态不变"]
+    HANDLER -->|成功| COMMIT["━━ 提交点 ━━\ncurrent = target"]
+    COMMIT --> ENTER["OnEnter 截面"]
+    ENTER --> J{"target == NodeEnd?"}
+    J -->|是| K["state = Completed\nOnMachineExit"]
+    K --> PERSIST["persist snapshot"]
+    J -->|否| PERSIST
+    PERSIST --> DONE["返回 postErr"]
+```
+
+### 状态转移流程（TransitTo · Actor 包装）
+
+```mermaid
+flowchart TD
+    A["actor.TransitTo(ctx, target, event, selfActions...)"] --> RE{"ctx 含 actor.ctxKey?"}
+    RE -->|是·重入| DIRECT["直接调用 machine.TransitTo\n（跳过 channel）"]
+    RE -->|否| CL{"actor.closed?"}
+    CL -->|是| DIRECT2["直接调用 machine.TransitTo\n（返回状态错误）"]
+    CL -->|否| ENRICH["enrichedCtx = ctx + actor.ctxKey"]
+    ENRICH --> SEND["发送 op 到 channel"]
+    SEND --> WAIT{"select"}
+    WAIT -->|"op.done"| RESULT["返回结果"]
+    WAIT -->|"ctx.Done()"| TIMEOUT["返回 ctx.Err()"]
+    WAIT -->|"actor.done"| DIRECT3["Actor 已关闭\n直接调用 machine.TransitTo"]
 ```
 
 ### 自执行行动流程（RunSelf）
 
 ```mermaid
 flowchart TD
-    A["RunSelf(ctx, name, event)"] --> AB{"acquireBusy"}
-    AB -->|"busy 且非重入"| E0["❌ ErrMachineBusy"]
-    AB -->|ok| B{"Machine 状态\n== Running?"}
-    B -->|否| E1["releaseBusy\n❌ ErrMachineNotRunning"]
+    A["RunSelf(ctx, name, event)"] --> B{"state == Running?"}
+    B -->|否| E1["❌ ErrMachineNotRunning"]
     B -->|是| C{"SelfActions[name]\n存在?"}
-    C -->|否| E2["releaseBusy\n❌ ErrSelfActionNotFound"]
-    C -->|是| MU["buildContext\nmu.Unlock"]
-    MU --> E["执行 Handler.Execute（UNLOCKED）"]
-    E --> R["releaseIfRoot\n返回"]
+    C -->|否| E2["❌ ErrSelfActionNotFound"]
+    C -->|是| E["执行 Handler.Execute"]
+    E --> R["返回结果"]
 ```
 
 ---
@@ -549,7 +712,6 @@ flowchart TD
 ```go
 var (
     ErrMachineNotRunning       = errors.New("statemachine: machine is not running")
-    ErrMachineBusy             = errors.New("statemachine: machine is busy executing another operation")
     ErrNoTransition            = errors.New("statemachine: no transition to target state from current node")
     ErrSelfActionNotFound      = errors.New("statemachine: self-action not found by name")
     ErrMachineExists           = errors.New("statemachine: machine with this id already exists")
@@ -565,109 +727,219 @@ var (
 )
 ```
 
+**对比旧设计移除的错误：**
+
+| 移除错误 | 原用途 | 移除原因 |
+|----------|--------|----------|
+| `ErrMachineBusy` | busy flag 拒绝并发调用 | 裸实例改为 panic（`writing` 检测器）；Actor 排队而非拒绝 |
+
 ---
 
 ## 并发模型
 
-### Split-Phase Locking with Context-Based Ownership
+### 双层设计：裸结构体 + Actor 插件
 
-`Machine` 采用两层并发控制，结构性消除跨 Machine 死锁。
-
-| 层面 | 机制 | 持有时长 | 作用 |
-|------|------|----------|------|
-| **状态保护** | `mu sync.Mutex` | 微秒级，仅覆盖字段读写 | 保护 current/state/metadata 的原子访问 |
-| **执行序列化** | `busy bool`（mu 保护） | 一次操作的全生命周期 | 防止同一 Machine 并发执行 handler/hook |
-
-**核心不变式：mu 不跨越任何用户代码执行。** 所有 handler 和 hook 均在 mu.Unlock 之后运行。
-
-### Context-Based Ownership（可重入机制）
-
-每个 Machine 实例持有唯一的 `ctxKey *struct{}`，作为 `context.Value` 的键。
-
-- **首次获取**：`busy=true`，将 ownership token 注入 context → `context.WithValue(ctx, m.ctxKey, struct{}{})`
-- **同调用链重入**：检测到 `ctx.Value(m.ctxKey) != nil` → 允许，不设 busy（非 root）
-- **外部并发**：`busy==true` 且 context 中无 token → 返回 `ErrMachineBusy`
-
-不同 Machine 的 ctxKey 是不同的指针值，在 context 链中互不干扰。嵌套跨多台 Machine 时，所有 ownership token 共存于同一 context 链中。
-
-### TransitTo 五阶段执行
+状态机逻辑（图遍历、hook/handler 执行）与并发策略（串行化、重入检测）是两个**独立的正交关注点**。
+框架将它们分到两个层次，各自简洁、可独立测试。
 
 ```
-Phase 1 — Acquire & Validate（mu locked）
-  mu.Lock()
-    acquireBusy(ctx)
-    validate: state, cancelPending, transition, selfActions
-    smCtx = buildContext()
-  mu.Unlock()
-
-Phase 2 — Pre-commit Execution（UNLOCKED）
-  selfActions → OnExit hooks → Transition Handlers
-  失败 → releaseIfRoot → return err（状态不变）
-
-Phase 3 — Commit（mu locked）
-  mu.Lock()
-    current = target
-    if NodeEnd: state = Completed
-  mu.Unlock()
-
-Phase 4 — Post-commit Execution（UNLOCKED）
-  OnEnter hooks → OnMachineExit（if completed）
-
-Phase 5 — Finalize（mu locked → persist UNLOCKED）
-  mu.Lock()
-    snap = snapshot()
-    if root: releaseBusy()
-  mu.Unlock()
-  onPersist(snap)
+┌──────────────────────────────────────────┐
+│  actor[T]  （可选 · 并发安全）             │ ← goroutine + channel 串行化
+│  职责：并发序列化、重入检测、ctx 背压       │    ctxKey 重入检测
+├──────────────────────────────────────────┤
+│  machine[T]  （核心 · 裸结构体）           │ ← writing 检测（同 map）
+│  职责：图遍历、hook/handler 执行、持久化    │    并发访问直接 panic
+└──────────────────────────────────────────┘
 ```
 
-### 死锁消除证明
+### 裸实例 · Model B
 
-```
-machineA.RunSelf(ctx, "replaceOrder")
-  Phase 1: A.mu.Lock → busy=true, ctx2={A.ctxKey} → A.mu.Unlock
-  Phase 2 (UNLOCKED, A 无任何同步原语被持有):
-    handler:
-      machineB.TransitTo(ctx2, "rejected")
-        Phase 1: B.mu.Lock → busy=true, ctx3={A.ctxKey, B.ctxKey} → B.mu.Unlock
-        Phase 2: handlers...
-        Phase 3: B.mu.Lock → commit → B.mu.Unlock
-        Phase 4 (UNLOCKED):
-          OnEnter:
-            machineA.RunSelf(ctx3, "settleFill")
-              Phase 1: A.mu.Lock → ctx3 有 A.ctxKey → 可重入 ✓ → A.mu.Unlock
-              Phase 2: handler 执行
-              Phase 3: 非 root → 不释放 busy
-            return ✓
-        Phase 5: B finalize; B.busy=false
-      return ✓
-  Phase 3: root → A.mu.Lock → A.busy=false → A.mu.Unlock
+`machine[T]` 不包含 `sync.Mutex`、`ctxKey`。所有方法是**纯线性代码**，不存在 lock/unlock 交错。
+
+**契约：并发访问直接 panic，和 Go 原生 `map` 行为一致。** `writing atomic.Uint32` 是并发访问检测器（不是同步原语），机制与 map 的 `hashWriting` 相同：
+
+- **公开变更方法**（`TransitTo`、`RunSelf`、`Cancel`、`ForceState`）入口 `CAS(0→1)` 失败则 panic，出口 `Store(0)`
+- **公开读方法**（`CurrentNode`、`State`、`Snapshot` 等）检查 `writing != 0` 则 panic（concurrent read and write）
+- **handler 内重入同一裸实例同样 panic**——裸实例重入会破坏 outer TransitTo 的状态假设，panic 是正确行为
+
+**实现分层：公开方法 = enterWrite + 内部方法 + exitWrite。** 实际状态机逻辑在未导出方法（`doTransitTo`、`doRunSelf`、`doCancel`、`doForceState`）中，不含 writing 检查。内部读方法（`snapshot`）同理。公开方法只是薄壳：
+
+```go
+func (m *machine[T]) TransitTo(...) error {
+    m.enterWrite()
+    defer m.exitWrite()
+    return m.doTransitTo(...)
+}
 ```
 
-### 并发拒绝证明
+**Actor 为何天然绕过检测**：`actor[T]` 与 `machine[T]` 同包，直接调用 `a.inner.doTransitTo()` 等未导出方法。不经公开方法，不触发 enterWrite，无需任何"禁用"机制——标准 Go 同包访问。
+
+单 goroutine 顺序调用时，检测器零开销（一次无竞争 CAS）。
+
+TransitTo 的执行流从当前设计的 5 阶段 split-phase locking 退化为直线代码：
 
 ```
-Goroutine 1: machineA.RunSelf(ctx1, "replaceOrder")
-  Phase 1: acquireBusy(ctx1) → busy=true ✓
-
-Goroutine 2: machineA.TransitTo(ctx2, "abandoned")
-  Phase 1: acquireBusy(ctx2) → busy==true, ctx2 无 A.ctxKey → ErrMachineBusy ✓
+0. enterWrite（CAS 0→1，失败则 panic）
+1. 状态校验（state, cancelPending）
+2. 查找 Transition、校验 selfActions
+3. 执行 selfActions → OnExit → Handlers    ← 失败则返回，状态不变
+4. ━━ 提交 ━━  current = target
+5. 执行 OnEnter → OnMachineExit（if completed）
+6. 持久化 snapshot
+7. exitWrite（Store 0）
 ```
 
-### Cancel 与 busy 的交互
+没有 mu.Lock/Unlock，没有 acquireBusy/releaseBusy，没有 isRoot 追踪。代码量从当前 ~150 行降至 ~70 行。
 
-| 场景 | 行为 |
+### Actor 包装器 · Model A
+
+`actor[T]` 为 Machine 接口的并发安全实现。内部结构：
+
+```go
+type actor[T any] struct {
+    inner    *machine[T]        // 被包装的裸实例
+    ops      chan op             // 变更操作信箱（unbuffered）
+    quit     chan struct{}       // Close() 信号
+    done     chan struct{}       // event loop 退出信号
+    ctxKey   *struct{}           // 每 actor 唯一的 context.Value 键
+    closed   atomic.Int32        // 0=运行中 1=已关闭
+    snapshot atomic.Value        // 原子快照，read 方法从此处无锁读取
+}
+```
+
+**event loop**：一个 goroutine 从 `ops` channel 逐条取出操作执行。天然串行，零锁竞争。构造时 `NewActor` 先存储初始快照（`a.snapshot.Store(a.inner.snapshot())`），确保 loop 启动前 read 方法就能返回有效值。
+
+```go
+func (a *actor[T]) loop() {
+    defer close(a.done)
+    for {
+        select {
+        case op := <-a.ops:
+            op.fn()
+            a.snapshot.Store(a.inner.snapshot()) // 更新原子快照
+            close(op.done)
+            if a.inner.isTerminal() {
+                a.closed.Store(1)
+                return // 自动退出
+            }
+        case <-a.quit:
+            a.closed.Store(1)
+            return
+        }
+    }
+}
+```
+
+**发送模式**：
+
+```go
+func (a *actor[T]) TransitTo(ctx context.Context, target NodeID, event any, selfActions ...string) error {
+    // 1. 重入检测：同一执行链内直接调用内部方法，跳过 channel 和 writing 检测
+    if ctx.Value(a.ctxKey) != nil {
+        return a.inner.doTransitTo(ctx, target, event, selfActions...)
+    }
+
+    // 2. Actor 已关闭：一律返回 ErrMachineNotRunning，不转发到底层 machine
+    if a.closed.Load() == 1 {
+        return ErrMachineNotRunning
+    }
+
+    // 3. 注入 ownership token，通过 channel 串行化
+    enrichedCtx := context.WithValue(ctx, a.ctxKey, struct{}{})
+    errCh := make(chan error, 1)
+    done := make(chan struct{})
+
+    select {
+    case a.ops <- op{
+        fn:   func() { errCh <- a.inner.doTransitTo(enrichedCtx, target, event, selfActions...) },
+        done: done,
+    }:
+        select {
+        case err := <-errCh:
+            return err
+        case <-ctx.Done():
+            return ctx.Err() // 调用方放弃等待，op 继续在 loop 中执行
+        }
+    case <-ctx.Done():
+        return ctx.Err()
+    case <-a.done:
+        // Actor 在等待期间关闭（终态或 Close），直接返回错误
+        return ErrMachineNotRunning
+    }
+}
+```
+
+**Context 超时行为**：当调用方 ctx 超时返回时，已进入 loop 的操作继续执行完毕（不中断 handler）。调用方不知道操作是否成功完成。Handler 自身应通过 `ctx.Done()` 协作式检查超时。这与数据库驱动的超时语义一致：你可以取消等待，但查询可能继续。
+
+### Actor 可重入机制
+
+每个 Actor 持有唯一的 `ctxKey *struct{}`。首次通过 Actor 调用时，ownership token 注入 context：
+
+```
+ctx = context.WithValue(ctx, actor.ctxKey, struct{}{})
+```
+
+当 handler 内嵌套调用同一 Actor 的方法时：
+
+```go
+if ctx.Value(a.ctxKey) != nil {
+    return a.inner.doTransitTo(ctx, ...)  // 调用内部方法，跳过 channel 和 writing 检测
+}
+```
+
+**为什么安全（不死锁）：** 重入调用发生在 event loop goroutine 内部（或由它驱动的调用链中）。channel 被跳过，操作在同一执行流中线性执行。`machine[T]` 是裸结构体，无锁可死锁。
+
+### 跨 Machine 可重入
+
+不同 Machine/Actor 的 `ctxKey` 是不同的指针值。Context 链可同时持有多个 ownership token：
+
+```
+machineA.handler 内调用 actorB.TransitTo(ctx):
+  ctx 有 A 的 token，无 B 的 → 不是 B 的重入 → 通过 B 的 channel 串行化 ✓
+
+actorB.handler 内调用 actorA.TransitTo(ctx):
+  ctx 有 A 和 B 的 token → 是 A 的重入 → 直接调用 A.inner ✓
+```
+
+**跨 Machine 调用的安全性证明：**
+
+```
+1. G1 调用 actorA.TransitTo → 发送 op → G1 阻塞
+2. G2 (A的loop) 收到 op → 调用 machineA.doTransitTo → handler 运行
+3. G2 调用 actorB.TransitTo → 发送 op → G2 阻塞
+4. G3 (B的loop) 收到 op → 调用 machineB.doTransitTo → handler 运行
+5. G3 调用 actorA.TransitTo → ctx 有 A.ctxKey → 重入 → 直接调用 machineA.doTransitTo
+
+步骤 5：G3 访问 machineA。G2 (A的loop) 阻塞在步骤 3。
+→ 任意时刻只有一个 goroutine 访问 machineA。安全 ✓
+```
+
+### Actor 生命周期管理
+
+| 事件 | 行为 |
 |------|------|
-| `Cancel(force=true)` 且 idle | 立即 state=Cancelled → OnMachineExit → persist |
-| `Cancel(force=true)` 且 busy | 退化为 cancelPending，in-flight 操作的下次 TransitTo 生效 |
-| `Cancel(force=false)` | 设置 cancelPending，下次 TransitTo 生效 |
-| `ForceState` 且 busy | 返回 `ErrMachineBusy` |
+| 机器到达终态（Completed / Cancelled） | event loop 检测到 `isTerminal()` → 设 closed=1 → loop 退出 → goroutine 回收 |
+| 手动调用 `Close()` | 关闭 quit channel → loop 收到信号退出 → `<-a.done` 等待退出完毕 |
+| Actor 关闭后的调用 | 检测到 closed=1 → 变更方法一律返回 `ErrMachineNotRunning`，不转发到底层 machine（避免并发访问裸实例）；读方法从原子快照返回最后已知状态 |
+
+**goroutine 无泄漏保证**：终态自动退出 + Close 手动退出，两条路径覆盖所有场景。Manager 的持久化回调在删除 map 条目时无需显式 Close Actor——Actor 在同一操作中检测到终态后自行退出。
+
+### Cancel 与 Actor 的交互
+
+| 场景 | 裸实例 | Actor |
+|------|--------|-------|
+| `Cancel(force=true)` | 立即取消 | 排队串行，等待 in-flight op 完成 → 立即取消 |
+| `Cancel(force=false)` | 设 cancelPending | 排队串行 → 设 cancelPending |
+| 取消后调用 TransitTo | ErrMachineNotRunning | Actor 排队 → ErrMachineNotRunning；已关闭则直接返回 ErrMachineNotRunning |
+
+**关键改进**：旧设计 `Cancel(force=true)` 在 busy 时退化为 cancelPending，语义不诚实。新设计 Actor 串行化保证 force=true **总是立即执行**——等当前 op 结束后立即取消，不退化。
 
 ### 其他保证
 
-- `Manager` 使用 `sync.RWMutex`，读操作（Get）并发安全，写操作（Create/Cancel/Recover）互斥
+- `Manager` 使用 `sync.RWMutex` 保护 `machines map`，读操作（Get、Range）并发安全，写操作（Create、Recover）互斥
 - `Graph` 不可变（Group 已展开），无需加锁
 - `Store` 的并发安全由实现方保证
+- Actor 的 read 方法（`CurrentNode`、`State`、`IsCompleted`、`Snapshot`）从 `atomic.Value` 快照无锁读取，不经 channel，无死锁风险。event loop 每次 op 完成后更新快照。handler 内读同一 Actor 的状态安全无阻塞
 
 ---
 
@@ -682,89 +954,124 @@ TransitTo 是多步操作，需要明确提交点——即「状态转移在哪�
 完整执行序列与失败行为：
 
 ```
-Phase 1（mu locked）:
-  acquireBusy    → busy==true 且非重入：返回 ErrMachineBusy
-  state check    → 非 Running：返回 ErrMachineNotRunning
-  cancelPending? → 是：state=Cancelled → mu.Unlock → OnMachineExit → persist → 返回 ErrCancelPending
-  find transition → 未找到：返回 ErrNoTransition
-  validate selfActions → 不存在：返回 ErrSelfActionNotFound
-  buildContext
-mu.Unlock()
+1. 状态校验
+   state != Running → ErrMachineNotRunning
+   cancelPending   → state=Cancelled → OnMachineExit → persist → ErrCancelPending
 
-Phase 2（UNLOCKED）:
-  selfActions...  → 失败：releaseIfRoot，返回 error（状态不变）
-  OnExit 截面列表 → 失败：releaseIfRoot，返回 error（状态不变）
-  Handler         → 失败：releaseIfRoot，返回 error（状态不变）
+2. 查找与校验
+   find transition → 未找到：ErrNoTransition
+   validate selfActions → 不存在：ErrSelfActionNotFound
 
-Phase 3（mu locked）: ━━━ 提交点 ━━━
-  current = target
-  if NodeEnd: state = Completed
-mu.Unlock()
+3. 前置执行（提交前）
+   selfActions    → 失败：返回 error，状态不变
+   OnExit 截面    → 失败：返回 error，状态不变
+   Handlers       → 失败：返回 error，状态不变
 
-Phase 4（UNLOCKED）:
-  OnEnter 截面列表 → 失败：返回 error（附带 ErrOnEnterFailed，转移已提交）
-  OnMachineExit   → 仅终止节点触发，失败返回 error（附带 ErrOnMachineExitFailed）
+4. ━━ 提交点 ━━
+   current = target
+   if NodeEnd: state = Completed
 
-Phase 5（mu locked → UNLOCKED）:
-  snapshot()
-  if root: releaseBusy()
-  onPersist → 失败：返回 error（附带 ErrStoreFailure，转移已提交）
+5. 后置执行（提交后）
+   OnEnter 截面    → 失败：返回 ErrOnEnterFailed，转移已提交
+   OnMachineExit   → 仅终止节点触发，失败返回 ErrOnMachineExitFailed
+
+6. 持久化
+   snapshot → persist → 失败：返回 ErrStoreFailure，转移已提交
 ```
 
-**实现方式：**
+**实现方式（裸实例，无锁）：**
 
 ```go
-func (m *Machine[T]) TransitTo(ctx context.Context, target NodeID, event any, selfActions ...string) error {
-    // ── Phase 1: Acquire & Validate (mu locked) ──
-    m.mu.Lock()
-    enrichedCtx, isRoot, ok := m.acquireBusy(ctx)
-    if !ok {
-        m.mu.Unlock()
-        return ErrMachineBusy
-    }
+// TransitTo 是公开方法壳：enterWrite + doTransitTo + exitWrite
+func (m *machine[T]) TransitTo(ctx context.Context, target NodeID, event any, selfActions ...string) error {
+    m.enterWrite()
+    defer m.exitWrite()
+    return m.doTransitTo(ctx, target, event, selfActions...)
+}
+
+// doTransitTo 是实际逻辑，不含 writing 检测。Actor 直接调用此方法。
+func (m *machine[T]) doTransitTo(ctx context.Context, target NodeID, event any, selfActions ...string) error {
+    // ── 1. 状态校验 ──
     if m.state != MachineRunning {
-        if isRoot { m.releaseBusy() }
-        m.mu.Unlock()
         return ErrMachineNotRunning
     }
     if m.cancelPending {
         m.state = MachineCancelled
         m.cancelPending = false
-        smCtx := m.buildContext(enrichedCtx, event)
-        m.mu.Unlock()
-        // OnMachineExit (UNLOCKED)
-        ...
-        // Finalize: snapshot + releaseBusy + persist
-        ...
+        smCtx := m.buildContext(ctx, event)
+        // OnMachineExit...
+        // persist...
         return ErrCancelPending
     }
+
+    // ── 2. 查找与校验 ──
     node := m.graph.node(m.current)
-    // find transition, validate selfActions...
-    smCtx := m.buildContext(enrichedCtx, event)
-    m.mu.Unlock()
+    trans := findTransition(node, target)
+    if trans == nil {
+        return ErrNoTransition
+    }
+    for _, name := range selfActions {
+        if _, ok := node.SelfActions[name]; !ok {
+            return fmt.Errorf("%w: %s", ErrSelfActionNotFound, name)
+        }
+    }
 
-    // ── Phase 2: Pre-commit Execution (UNLOCKED) ──
-    // selfActions → OnExit → Handlers
+    smCtx := m.buildContext(ctx, event)
 
-    // ── Phase 3: Commit (mu locked) ──
-    m.mu.Lock()
+    // ── 3. 前置执行 ──
+    for _, name := range selfActions {
+        if err := node.SelfActions[name].Execute(smCtx); err != nil {
+            return err
+        }
+    }
+    for _, hook := range node.OnExit {
+        if err := hook(smCtx); err != nil {
+            return err
+        }
+    }
+    for _, h := range trans.Handlers {
+        if err := h.Execute(smCtx); err != nil {
+            return err
+        }
+    }
+
+    // ── 4. 提交 ──
     m.current = target
-    if target == NodeEnd { m.state = MachineCompleted }
-    m.mu.Unlock()
+    smCtx.CurrentNode = target
+    completed := target == NodeEnd
+    if completed {
+        m.state = MachineCompleted
+        smCtx.State = MachineCompleted
+    }
 
-    // ── Phase 4: Post-commit (UNLOCKED) ──
-    // OnEnter → OnMachineExit (if completed)
+    // ── 5. 后置执行 ──
+    var postErr error
+    targetNode := m.graph.node(target)
+    for _, hook := range targetNode.OnEnter {
+        if err := hook(smCtx); err != nil {
+            postErr = fmt.Errorf("%w: %w", ErrOnEnterFailed, err)
+            break
+        }
+    }
+    if completed && m.graph.OnMachineExit() != nil {
+        if err := m.graph.OnMachineExit()(smCtx); err != nil && postErr == nil {
+            postErr = fmt.Errorf("%w: %w", ErrOnMachineExitFailed, err)
+        }
+    }
 
-    // ── Phase 5: Finalize ──
-    m.mu.Lock()
-    snap := m.snapshot()
-    if isRoot { m.releaseBusy() }
-    m.mu.Unlock()
-    m.onPersist(ctx, snap)
+    // ── 6. 持久化 ──
+    if m.onPersist != nil {
+        snap := m.snapshot()
+        if err := m.onPersist(ctx, snap); err != nil && postErr == nil {
+            postErr = fmt.Errorf("%w: %w", ErrStoreFailure, err)
+        }
+    }
 
     return postErr
 }
 ```
+
+**对比旧设计：** 无 mu.Lock/Unlock 交错，无 acquireBusy/releaseBusy，无 isRoot 追踪。公开方法（`TransitTo`）是 `enterWrite` + `doTransitTo` + `exitWrite` 的薄壳；`doTransitTo` 是纯线性代码。Actor 直接调用 `doTransitTo`，天然绕过 writing 检测。
 
 关键点：
 - 自执行行动按名称查找，不存在则返回 `ErrSelfActionNotFound`
@@ -794,9 +1101,10 @@ type Context[T any] struct {
 
 | 范围 | 保证 | 实现 |
 |------|------|------|
-| 单 Machine 内 | **严格串行** | `busy` 执行序列化 + `mu` split-phase |
+| 单 Machine 内（裸） | **并发访问直接 panic** | `writing` 检测器，同 Go map 的 `hashWriting` |
+| 单 Machine 内（Actor） | **严格串行** | channel 天然 FIFO |
 | 跨 Machine | **无排序** | 实例间完全隔离 |
-| 外部调用顺序 | **调用方负责** | 框架不缓存/排队/重排请求 |
+| 外部调用顺序 | **调用方负责** | 框架不缓存/排队/重排请求（裸模式） |
 
 ### 幂等性
 
@@ -813,8 +1121,10 @@ type Context[T any] struct {
 
 ### Create 实现
 
+Manager.Create 先创建裸 machine、配置持久化回调，再通过 `wrap` 工厂包装为最终的 Machine 接口。
+
 ```go
-func (mgr *Manager[T]) Create(ctx context.Context, key string, opts ...Option[T]) (*Machine[T], error) {
+func (mgr *Manager[T]) Create(ctx context.Context, key string, opts ...Option[T]) (Machine[T], error) {
     mgr.mu.Lock()
     defer mgr.mu.Unlock()
 
@@ -822,79 +1132,70 @@ func (mgr *Manager[T]) Create(ctx context.Context, key string, opts ...Option[T]
         return nil, ErrMachineExists
     }
 
-    m := New(key, mgr.graph, opts...)
+    // 创建裸实例（同包访问未导出类型）
+    m := newMachine(key, mgr.graph, opts...)
 
     if hook := mgr.graph.OnMachineEnter(); hook != nil {
-        if err := hook(m.BuildContext(ctx, nil)); err != nil {
+        if err := hook(m.buildContext(ctx, nil)); err != nil {
             return nil, err
         }
     }
 
     startNode := mgr.graph.node(NodeStart)
     for _, hook := range startNode.OnEnter {
-        if err := hook(m.BuildContext(ctx, nil)); err != nil {
+        if err := hook(m.buildContext(ctx, nil)); err != nil {
             return nil, err
         }
     }
 
-    m.SetOnPersist(mgr.persistCallback(key))
+    // 注入持久化回调
+    m.onPersist = mgr.persistCallback(key)
 
     if mgr.store != nil {
-        if err := mgr.store.Save(ctx, key, m.Snapshot()); err != nil {
+        if err := mgr.store.Save(ctx, key, m.snapshot()); err != nil {
             return nil, err
         }
     }
 
-    mgr.machines[key] = m
-    return m, nil
+    // 通过工厂函数包装（裸模式返回 m 本身，Actor 模式返回 newActor(m)）
+    wrapped := mgr.wrap(m)
+    mgr.machines[key] = wrapped
+    return wrapped, nil
 }
 ```
 
 ### 取消实现
 
-Cancel 同样使用 split-phase：mu 仅保护字段读写，OnMachineExit 在 mu.Unlock 后执行。
-
-force=true 且 busy 时退化为 cancelPending，避免阻塞或中断 in-flight 操作。
+裸实例的 Cancel 同样是公开壳 + 内部逻辑的分层：
 
 ```go
-func (m *Machine[T]) Cancel(ctx context.Context, force bool) error {
-    m.mu.Lock()
+func (m *machine[T]) Cancel(ctx context.Context, force bool) error {
+    m.enterWrite()
+    defer m.exitWrite()
+    return m.doCancel(ctx, force)
+}
+
+func (m *machine[T]) doCancel(ctx context.Context, force bool) error {
     if m.state != MachineRunning {
-        m.mu.Unlock()
         return ErrMachineNotRunning
     }
 
     if !force {
         m.cancelPending = true
-        snap := m.snapshot()
-        m.mu.Unlock()
-        // persist (UNLOCKED)
-        ...
+        // persist...
         return nil
     }
 
-    // force=true, but busy — degrade to cancelPending
-    if m.busy {
-        m.cancelPending = true
-        snap := m.snapshot()
-        m.mu.Unlock()
-        // persist (UNLOCKED)
-        ...
-        return nil
-    }
-
-    // force=true, idle — immediate cancellation
+    // force=true — 立即取消
     m.state = MachineCancelled
     smCtx := m.buildContext(ctx, nil)
-    m.mu.Unlock()
-
-    // OnMachineExit (UNLOCKED)
-    ...
-    // snapshot + persist (UNLOCKED)
-    ...
+    // OnMachineExit...
+    // persist...
     return postErr
 }
 ```
+
+**对比旧设计：** 移除了 `if m.busy { 退化为 cancelPending }` 分支。裸实例通过 `writing` 检测器保证并发访问直接 panic。Actor 通过 channel 串行化保证 force=true 总是立即执行。
 
 ### 崩溃恢复流程
 
@@ -919,9 +1220,9 @@ func (mgr *Manager[T]) Recover(ctx context.Context) error {
         if mgr.graph.node(snap.CurrentNode) == nil {
             continue
         }
-        m := FromSnapshot(mgr.graph, snap)
-        m.SetOnPersist(mgr.persistCallback(key))
-        mgr.machines[key] = m
+        m := fromSnapshot(mgr.graph, snap)
+        m.onPersist = mgr.persistCallback(key)
+        mgr.machines[key] = mgr.wrap(m) // 根据模式自动包装
     }
 
     return nil
@@ -930,30 +1231,31 @@ func (mgr *Manager[T]) Recover(ctx context.Context) error {
 
 ### 状态校正（ForceState）
 
-busy 时直接拒绝，防止与 in-flight 操作冲突。
+裸实例的 ForceState 同样是公开壳 + 内部逻辑的分层：
 
 ```go
-func (m *Machine[T]) ForceState(ctx context.Context, targetNode NodeID) error {
-    m.mu.Lock()
-    if m.busy {
-        m.mu.Unlock()
-        return ErrMachineBusy
-    }
+func (m *machine[T]) ForceState(ctx context.Context, targetNode NodeID) error {
+    m.enterWrite()
+    defer m.exitWrite()
+    return m.doForceState(ctx, targetNode)
+}
+
+func (m *machine[T]) doForceState(ctx context.Context, targetNode NodeID) error {
     if m.graph.node(targetNode) == nil {
-        m.mu.Unlock()
         return ErrNodeNotFound
     }
+
     m.current = targetNode
     m.cancelPending = false
+
     if targetNode == NodeEnd {
         m.state = MachineCompleted
     } else {
         m.state = MachineRunning
     }
-    snap := m.snapshot()
-    m.mu.Unlock()
-    // persist (UNLOCKED)
-    ...
+
+    // persist...
+    return nil
 }
 ```
 
@@ -964,7 +1266,6 @@ func (m *Machine[T]) ForceState(ctx context.Context, targetNode NodeID) error {
 | **调用方** | 业务系统 | 对账/运维系统 |
 | **遵守图规则** | 是 | 否 |
 | **执行 Hook/Handler** | 是 | 否 |
-| **busy 时行为** | 重入允许 / 外部返回 ErrMachineBusy | 返回 ErrMachineBusy |
 | **持久化** | 是 | 是 |
 
 ### 设计约束汇总
@@ -974,7 +1275,8 @@ func (m *Machine[T]) ForceState(ctx context.Context, targetNode NodeID) error {
 | 原子性 | Handler 前失败回滚，Handler 后提交 | — |
 | 一致性 | 状态转移严格按图执行，不可跳跃 | — |
 | 持久化一致性 | at-least-once，快照在提交后写入 | Handler 幂等 |
-| 有序性 | 单实例 busy 序列化 | 外部调用顺序 |
+| 有序性（裸） | 无 | 调用方保证单线程或外部同步 |
+| 有序性（Actor） | 单实例严格串行 | — |
 | 幂等性 | TransitTo 同目标第二次自然失败 | RunSelf/Handler 幂等 |
 | 状态校正 | ForceState 绕过图规则直接修正 | 对账逻辑判断何时调用 |
 
@@ -982,7 +1284,7 @@ func (m *Machine[T]) ForceState(ctx context.Context, targetNode NodeID) error {
 
 ## 使用示例
 
-### 订单状态机
+### 裸模式 — 单 goroutine 驱动
 
 ```go
 package main
@@ -993,7 +1295,6 @@ import (
     "log"
 )
 
-// 业务元数据：强类型，编译期安全
 type OrderMeta struct {
     OrderID string
     Amount  float64
@@ -1003,7 +1304,6 @@ func main() {
     ctx := context.Background()
     b := sm.NewBuilder[OrderMeta]()
 
-    // 系统起始节点：定义进入第一个业务状态的 Transition
     b.Node(sm.NodeStart, func(n *sm.NodeBuilder[OrderMeta]) {
         n.Transition("pending", sm.ActionHandlerFunc[OrderMeta](func(ctx sm.Context[OrderMeta]) error {
             log.Println("订单创建")
@@ -1050,18 +1350,77 @@ func main() {
     })
 
     g, _ := b.Build()
-    mgr := sm.NewManager(g)
+
+    // 裸模式：New() 返回 Machine[T] 接口，底层是非并发安全的裸实例
+    m := sm.New[OrderMeta]("order-001", g,
+        sm.WithMetadata(OrderMeta{OrderID: "001", Amount: 99.90}),
+    )
+    defer m.Close() // no-op for bare, good practice
+
+    m.TransitTo(ctx, "pending", nil)
+    m.TransitTo(ctx, "paid", nil)
+    m.RunSelf(ctx, "audit", nil)
+    m.TransitTo(ctx, "shipped", nil, "audit")
+    m.TransitTo(ctx, sm.NodeEnd, nil)
+    log.Println("order-001 state:", m.State()) // MachineCompleted
+}
+```
+
+### Actor 模式 — 多 goroutine 并发安全
+
+```go
+func main() {
+    ctx := context.Background()
+    g := buildOrderGraph() // 同上的 Graph 构建
+
+    // Manager + Actor 模式：所有实例自动包装为 Actor
+    mgr := sm.NewManager(g,
+        sm.WithActor[OrderMeta](),
+        sm.WithStore(myRedisStore),
+    )
 
     m, _ := mgr.Create(ctx, "order-001",
         sm.WithMetadata(OrderMeta{OrderID: "001", Amount: 99.90}),
     )
-    m.TransitTo(ctx, "pending", nil)
-    m.TransitTo(ctx, "paid", nil)
-    m.RunSelf(ctx, "audit", nil)                    // 执行命名自执行行动
-    m.TransitTo(ctx, "shipped", nil, "audit")       // 附带自执行行动名称
-    m.TransitTo(ctx, sm.NodeEnd, nil)
-    log.Println("order-001 state:", m.State()) // MachineCompleted
+    // m 是 Machine[T] 接口，底层自动包装为 Actor
+    // 多个 goroutine 可安全并发调用
+
+    var wg sync.WaitGroup
+    wg.Add(2)
+
+    // Goroutine 1: 推进状态
+    go func() {
+        defer wg.Done()
+        m.TransitTo(ctx, "pending", nil) // 串行化执行
+        m.TransitTo(ctx, "paid", nil)
+    }()
+
+    // Goroutine 2: 执行自执行行动
+    go func() {
+        defer wg.Done()
+        m.RunSelf(ctx, "audit", nil) // 排队等待，不返回 ErrMachineBusy
+    }()
+
+    wg.Wait()
 }
+```
+
+### 独立 Actor 包装（不使用 Manager）
+
+```go
+// 先创建裸实例
+raw := sm.New[OrderMeta]("order-001", g,
+    sm.WithMetadata(OrderMeta{OrderID: "001"}),
+    sm.WithOnPersist(myPersistFunc),
+)
+
+// 包装为 Actor
+a := sm.NewActor(raw)
+defer a.Close() // 重要：停止 event loop goroutine
+
+// 并发安全使用
+a.TransitTo(ctx, "pending", nil)
+a.TransitTo(ctx, "paid", nil)
 ```
 
 ---
@@ -1088,7 +1447,9 @@ func main() {
 | 持久化一致性 | exactly-once / at-least-once | **at-least-once** | 无分布式事务，契约要求 Handler 幂等 |
 | NodeEnd 自动创建 | 必须声明 / 自动创建 | **自动创建** | 用户只需关注业务节点的出口 Transition 到 NodeEnd，无需显式声明空终止节点 |
 | 类型安全 | `map[string]any` / 泛型 | **泛型** | `Context[T]` 全链路强类型，消除 Metadata 类型断言，编译期捕获类型错误 |
-| 并发模型 | 全程 Mutex / Split-Phase | **Split-Phase** | mu 仅保护字段读写，busy + ctxKey 序列化执行树；结构性消除跨 Machine 死锁 |
+| **并发模型** | **全程 Mutex / Split-Phase / 裸+Actor** | **裸结构体 + Actor 插件** | 状态机逻辑和并发策略是正交关注点。裸结构体内置 `writing` 检测器（同 map 的 `hashWriting`）并发直接 panic；Actor 提供真正的并发安全（排队而非拒绝）。旧 `busy` 返回 error 是民主协商，不诚实 |
+| **对外类型** | **具体类型 / 接口** | **Machine[T] 接口** | 裸实例和 Actor 都实现 Machine[T]；Manager 通过接口透明管理两种实现；调用方无感知底层模式。遵循 Go hash/cipher 等标准库的未导出具体类型 + 导出接口模式 |
+| **Actor 并发语义** | **拒绝（ErrBusy）/ 排队** | **排队** | 状态机天然是 Actor 模型的特例——持有私有状态、逐条处理消息。排队是语义正确的选择，context 超时作为背压 |
 
 ---
 
@@ -1098,6 +1459,7 @@ func main() {
 - **超时机制**：节点停留超时自动触发行动或取消
 - **条件分支**：基于 Context 数据自动选择分叉方向
 - **可视化**：导出 Graph 为 DOT/Mermaid 格式
+- **Actor 参数调优**：channel buffer size 等
 
 ---
 
@@ -1218,7 +1580,7 @@ func (o *orderOrchestrator) buildOrderGraph() *Graph[OrderMeta] {
 
 ```go
 func (o *orderOrchestrator) Recover(ctx context.Context) error {
-    // 1. 恢复两个 Manager
+    // 1. 恢复两个 Manager（各自根据 WithActor 配置自动包装）
     o.orders.Recover(ctx)
     o.items.Recover(ctx)
     // 2. 从业务存储重建关系映射

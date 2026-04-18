@@ -19,7 +19,8 @@ English · [简体中文](./README.zh-CN.md)
 - **Node Groups** — Group nodes to share lifecycle hooks and self-actions. Expanded at build time — zero runtime overhead.
 - **Transaction Semantics** — Pre-commit phase aborts on failure with no state change. Post-commit phase never rolls back.
 - **Pluggable Persistence** — Implement `Store[T]` to persist snapshots. Manager auto-recovers on restart.
-- **Manager** — Manages multiple machine instances by key with built-in concurrency safety.
+- **Dual Concurrency Model** — Bare `machine[T]` with concurrent-access panic detection (like Go map). Optional `NewActor()` wrapper serializes mutations via goroutine + channel; reads are lock-free via `atomic.Value`. Both implement the `Machine[T]` interface.
+- **Manager** — Manages multiple machine instances by key. Bare mode by default; `WithActor()` option wraps all instances in Actor for concurrency-safe access.
 - **Force Operations** — `ForceState` bypasses graph rules for admin/ops. `Cancel` supports graceful and immediate modes.
 
 ---
@@ -254,12 +255,23 @@ All runtime methods accept `context.Context` as the first parameter.
 ```go
 ctx := context.Background()
 
-// Direct creation (no manager)
+// Bare mode — not concurrency-safe; concurrent access panics (like Go map)
 m := sm.New("order-001", graph, sm.WithMetadata(OrderMeta{OrderID: "ORD-001"}))
+defer m.Close() // no-op for bare; good practice
 
-// Via Manager (recommended)
+// Bare mode via Manager (default)
 mgr := sm.NewManager(graph)
 m, err := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "ORD-001"}))
+
+// Actor mode via Manager — concurrency-safe
+mgr := sm.NewManager(graph, sm.WithActor[OrderMeta]())
+m, err := mgr.Create(ctx, "order-001")
+defer m.Close() // stops the event loop goroutine
+
+// Standalone Actor (wrap a bare machine)
+raw := sm.New("order-001", graph)
+a := sm.NewActor(raw)
+defer a.Close()
 ```
 
 ### Transitioning States
@@ -279,28 +291,28 @@ err := m.TransitTo(ctx, "shipped", &report, "audit", "log")
 **Execution order within `TransitTo`**:
 
 ```
-Phase 1 — Acquire & Validate (mu locked):
-  1. acquireBusy(ctx) → busy=true or reentrant or ErrMachineBusy
+enterWrite() — panics if another write is in-flight (same as Go map)
+  1. Check state (must be Running)
   2. Check cancelPending → if true, cancel immediately
   3. Find transition to target node
   4. Validate self-action names
-  5. buildContext, mu.Unlock()
+  5. buildContext
+exitWrite()
 
-Phase 2 — Pre-commit Execution (UNLOCKED):
+Pre-commit (unlocked, abort on any failure, no state change):
   a. Execute specified self-actions (by name)
   b. Run current node’s OnExit hooks
   c. Execute transition handlers in order (if any; skip if empty)
-  (abort on any failure, no state change)
 
-Phase 3 — Commit (mu locked):
-  ━━━ current node updated ━━━
+enterWrite()
+━━━ current node updated ━━━
+exitWrite()
 
-Phase 4 — Post-commit (UNLOCKED, no rollback):
+Post-commit (unlocked, no rollback):
   a. Run target node’s OnEnter hooks
   b. If target is NodeEnd → mark Completed, run OnMachineExit
 
-Phase 5 — Finalize (mu locked → UNLOCKED):
-  snapshot + releaseBusy + onPersist
+onPersist (after final exitWrite)
 ```
 
 ### Running Self-Actions
@@ -355,6 +367,45 @@ m.CurrentNode() // current NodeID
 m.State()       // MachineRunning | MachineCompleted | MachineCancelled
 m.IsCompleted() // bool
 ```
+
+---
+
+## Concurrency Modes
+
+`go-statemachine` provides two modes, both implementing the `Machine[T]` interface:
+
+| Mode | Type | Concurrency | Use case |
+|------|------|-------------|----------|
+| **Bare** | `machine[T]` | Not safe — concurrent mutations panic | Single-goroutine or externally serialized use |
+| **Actor** | `actor[T]` wraps `machine[T]` | Safe — mutations serialized via goroutine + channel | Multi-goroutine shared access |
+
+### Bare mode (default)
+
+```go
+m := sm.New("order-001", graph)
+// Use from a single goroutine, or serialize access externally.
+// Concurrent mutations panic like concurrent map writes.
+m.TransitTo(ctx, "paid", nil)
+defer m.Close() // no-op for bare
+```
+
+### Actor mode
+
+```go
+// Via Manager option (recommended for shared machines):
+mgr := sm.NewManager(graph, sm.WithActor[OrderMeta]())
+m, _ := mgr.Create(ctx, "order-001")
+defer m.Close() // stops the event-loop goroutine
+
+// Standalone (wrap any bare machine):
+raw := sm.New("order-001", graph)
+a := sm.NewActor(raw)
+defer a.Close()
+
+a.TransitTo(ctx, "paid", nil) // safe from multiple goroutines
+```
+
+Reads (`CurrentNode`, `State`, `IsCompleted`, `Snapshot`) are always lock-free via `atomic.Value` in Actor mode.
 
 ---
 
@@ -430,7 +481,7 @@ m, err := mgr.Create(ctx, "order-001", sm.WithMetadata(OrderMeta{OrderID: "001"}
 m, ok := mgr.Get("order-001")
 err := mgr.Cancel(ctx, "order-001", true)
 err := mgr.ForceState(ctx, "order-001", "paid")
-mgr.Range(func(key string, m *sm.Machine[OrderMeta]) bool {
+mgr.Range(func(key string, m sm.Machine[OrderMeta]) bool {
     return true
 })
 ```
@@ -547,7 +598,6 @@ All errors are **sentinel errors** checkable with `errors.Is`:
 | Error | Description |
 |-------|-------------|
 | `ErrMachineNotRunning` | Operation attempted on a completed or cancelled machine |
-| `ErrMachineBusy` | Another operation is in-flight on this machine (concurrent external call) |
 | `ErrNoTransition` | No transition from current node to specified target |
 | `ErrSelfActionNotFound` | Self-action with specified name not found on current node |
 | `ErrCancelPending` | `TransitTo` detected a pending cancel and finalized cancellation |
@@ -679,22 +729,25 @@ func main() {
 ## Architecture
 
 ```
-┌────────────────────────────────────────────────────────┐
-│                      Manager[T]                        │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐ │
-│  │ Machine[T] #1 │  │ Machine[T] #2 │  │ Machine[T] #N │ │
-│  │  key="ord-1"  │  │  key="ord-2"  │  │  key="ord-N"  │ │
-│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘ │
-│         └──────────────────┼──────────────────┘         │
-│                     ┌──────┴──────┐                     │
-│                     │  Graph[T]   │ (shared, immutable) │
-│                     └─────────────┘                     │
-│         ┌──────────────────────────────────┐            │
-│         │      Store[T] (optional)         │            │
-│         │  Save / Load / Delete / ListAll  │            │
-│         │  (all accept context.Context)    │            │
-│         └──────────────────────────────────┘            │
-└────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────┐
+│                       Manager[T]                           │
+│  ┌──────────────────┐  ┌──────────────────┐               │
+│  │   actor[T] #1    │  │   machine[T] #2  │  ...          │
+│  │ (WithActor opt)  │  │   (bare, default)│               │
+│  │ ┌──────────────┐ │  └──────────┬───────┘               │
+│  │ │  machine[T]  │ │             │                        │
+│  │ └──────┬───────┘ │             │                        │
+│  └────────┼─────────┘             │                        │
+│           └───────────────────────┘                        │
+│                Both implement Machine[T] interface         │
+│                     ┌─────────────┐                        │
+│                     │  Graph[T]   │ (shared, immutable)    │
+│                     └─────────────┘                        │
+│         ┌──────────────────────────────────┐               │
+│         │      Store[T] (optional)         │               │
+│         │  Save / Load / Delete / ListAll  │               │
+│         └──────────────────────────────────┘               │
+└────────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -710,7 +763,7 @@ func main() {
 | Gin-style closures | Ergonomic builder API. Scoped node/group configuration. |
 | Build-time BFS validation | Catches orphan nodes and dead ends before any machine is created. |
 | Pre/post-commit split | Clear contract: pre-commit safe to retry, post-commit may need compensation. |
-| Split-Phase Locking | `mu` only held for field reads/writes; `busy` + context-based ownership serializes execution trees. Structurally eliminates cross-machine deadlocks. |
+| Bare struct + Actor plugin | Bare `machine[T]` panics on concurrent writes (like Go map). `actor[T]` wraps it with goroutine + channel for safe concurrent use. Both implement `Machine[T]`. No mutex in the hot path. |
 | Deep-copy public `Graph.Node()` | External callers cannot mutate the shared graph. |
 | Manager auto-cleanup on terminal | Terminal machines removed from map and deleted from store. |
 
@@ -759,9 +812,11 @@ func main() {
 | `m.TransitTo(ctx, target, event, selfActions...)` | Drive transition |
 | `m.RunSelf(ctx, name, event)` | Execute a named self-action |
 | `m.Cancel(ctx, force)` | Cancel the machine |
-| `m.ForceState(ctx, node)` | Jump to any node (returns `ErrMachineBusy` if busy) |
+| `m.ForceState(ctx, node)` | Jump to any node, bypassing all graph rules |
 | `m.BuildContext(ctx, event)` | Build execution context |
-| `m.SetOnPersist(fn)` | Set persistence callback |
+| `m.Close()` | Release resources; no-op for bare, stops Actor's event-loop goroutine |
+| `NewActor[T](m)` | Wrap a bare `Machine[T]` in a concurrency-safe Actor |
+| `WithOnPersist[T](fn)` | Standalone option: set persistence callback |
 
 ### Manager
 
@@ -769,6 +824,7 @@ func main() {
 |--------|-------------|
 | `NewManager[T](graph, opts...)` | Create a manager |
 | `WithStore[T](store)` | Manager option: enable persistence |
+| `WithActor[T]()` | Manager option: wrap all machines in an Actor (concurrency-safe) |
 | `mgr.Create(ctx, key, opts...)` | Create and register a new machine |
 | `mgr.Get(key)` | Retrieve a machine by key |
 | `mgr.Range(fn)` | Iterate over a snapshot of current machines; callback may stop early by returning `false` |
