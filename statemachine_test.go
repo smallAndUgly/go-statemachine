@@ -1955,3 +1955,339 @@ func TestChaos_FullLifecycleTorture(t *testing.T) {
 		t.Fatalf("missing expected hooks in final transit, got %v", trace)
 	}
 }
+
+// =============================================================================
+// === Actor isolation & reentry tests
+// =============================================================================
+
+// TestActorCrossCallIsolation verifies that calling Actor B from inside
+// Actor A's handler goes through B's mailbox (serialized), NOT bypassing
+// it via false reentry detection due to zero-sized ctxKey aliasing.
+// Before the fix, new(struct{}) could return the same address for every actor,
+// causing ctx.Value(b.ctxKey) to hit a.ctxKey's value → direct call → data race.
+func TestActorCrossCallIsolation(t *testing.T) {
+	ctx := context.Background()
+
+	var actorB Machine[testMeta]
+
+	b := NewBuilder[testMeta]()
+	b.Node(NodeStart, func(n *NodeBuilder[testMeta]) {
+		n.Self("call-b", ActionHandlerFunc[testMeta](func(ctx Context[testMeta]) error {
+			// Runs inside A's event loop goroutine.
+			// Must go through B's mailbox, never bypass it.
+			actorB.TransitTo(ctx, "s1", nil)
+			return nil
+		}))
+		n.Transition("s1")
+	})
+	b.Node("s1", func(n *NodeBuilder[testMeta]) {
+		n.Self("call-b", ActionHandlerFunc[testMeta](func(ctx Context[testMeta]) error {
+			actorB.TransitTo(ctx, "s2", nil)
+			return nil
+		}))
+		n.Transition("s2")
+	})
+	b.Node("s2", func(n *NodeBuilder[testMeta]) {
+		n.Transition(NodeEnd)
+	})
+	g, _ := b.Build()
+
+	rawA := New("a", g)
+	rawB := New("b", g)
+	actorA := NewActor(rawA)
+	actorB = NewActor(rawB)
+	defer actorA.Close()
+	defer actorB.Close()
+
+	// Hammer: some goroutines drive A (whose handler cross-calls B),
+	// others drive B directly. With the old bug both paths write to
+	// B's inner machine from different goroutines without synchronization.
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			actorA.RunSelf(ctx, "call-b", nil)
+		}()
+		go func() {
+			defer wg.Done()
+			actorB.TransitTo(ctx, "s1", nil)
+		}()
+	}
+	wg.Wait()
+}
+
+// TestActorSameInstanceReentry verifies that a handler inside an Actor
+// can call back into the SAME Actor without deadlock (reentry detection).
+func TestActorSameInstanceReentry(t *testing.T) {
+	ctx := context.Background()
+
+	var a Machine[testMeta]
+
+	b := NewBuilder[testMeta]()
+	b.Node(NodeStart, func(n *NodeBuilder[testMeta]) {
+		n.Transition("step1")
+	})
+	b.Node("step1", func(n *NodeBuilder[testMeta]) {
+		// OnEnter runs post-commit: current is already step1.
+		// Reentrant call on the same actor must not deadlock.
+		n.OnEnter(func(ctx Context[testMeta]) error {
+			return a.TransitTo(ctx, "step2", nil)
+		})
+		n.Transition("step2")
+	})
+	b.Node("step2", func(n *NodeBuilder[testMeta]) {
+		n.Transition(NodeEnd)
+	})
+	g, _ := b.Build()
+
+	raw := New("test", g)
+	a = NewActor(raw)
+	defer a.Close()
+
+	if err := a.TransitTo(ctx, "step1", nil); err != nil {
+		t.Fatalf("reentrant transit failed: %v", err)
+	}
+	if a.CurrentNode() != "step2" {
+		t.Fatalf("expected step2 after reentry, got %s", a.CurrentNode())
+	}
+}
+
+// TestActorSnapshotMetadataPointerAliasing demonstrates that when T contains
+// pointer fields, Snapshot().Metadata shares those pointers with the Actor's
+// internal machine state. This is inherent to Go's shallow-copy semantics with
+// generics and is documented as a known limitation: use pure value types for T
+// if full Actor concurrency safety is needed.
+func TestActorSnapshotMetadataPointerAliasing(t *testing.T) {
+	type ptrMeta struct {
+		Count *int
+	}
+
+	ctx := context.Background()
+
+	b := NewBuilder[ptrMeta]()
+	b.Node(NodeStart, func(n *NodeBuilder[ptrMeta]) {
+		n.Transition(NodeEnd)
+	})
+	g, _ := b.Build()
+
+	count := 42
+	raw := New("test", g, WithMetadata(ptrMeta{Count: &count}))
+	a := NewActor(raw)
+	defer a.Close()
+
+	snap := a.Snapshot()
+
+	// Mutating through the snapshot's pointer modifies the shared underlying data.
+	*snap.Metadata.Count = 99
+
+	snap2 := a.Snapshot()
+	if *snap2.Metadata.Count != 99 {
+		t.Fatalf("expected aliased count=99, got %d — pointer aliasing not detected", *snap2.Metadata.Count)
+	}
+
+	// Contrast: value-type fields in Snapshot are independent copies.
+	_ = ctx
+}
+
+// TestActorWithCloneBreaksAliasing verifies that WithClone deep-copies metadata,
+// isolating snapshots from subsequent actor mutations.
+func TestActorWithCloneBreaksAliasing(t *testing.T) {
+	type ptrMeta struct {
+		Count *int
+	}
+
+	cloneFn := func(m ptrMeta) ptrMeta {
+		c := *m.Count
+		return ptrMeta{Count: &c}
+	}
+
+	b := NewBuilder[ptrMeta]()
+	b.Node(NodeStart, func(n *NodeBuilder[ptrMeta]) {
+		n.Self("inc", ActionHandlerFunc[ptrMeta](func(ctx Context[ptrMeta]) error {
+			*ctx.Metadata.Count += 10
+			return nil
+		}))
+		n.Transition(NodeEnd)
+	})
+	g, _ := b.Build()
+
+	count := 42
+	raw := New("test", g, WithMetadata(ptrMeta{Count: &count}))
+	a := NewActor(raw, WithClone(cloneFn))
+	defer a.Close()
+
+	snap1 := a.Snapshot()
+	if *snap1.Metadata.Count != 42 {
+		t.Fatalf("initial snapshot should be 42, got %d", *snap1.Metadata.Count)
+	}
+
+	// Mutate via actor — this changes the machine's internal *Count
+	ctx := context.Background()
+	if err := a.RunSelf(ctx, "inc", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// snap1 was cloned before the mutation — should still be 42
+	if *snap1.Metadata.Count != 42 {
+		t.Fatalf("WithClone should isolate snap1 from actor mutation, got %d want 42", *snap1.Metadata.Count)
+	}
+
+	snap2 := a.Snapshot()
+	if *snap2.Metadata.Count != 52 {
+		t.Fatalf("post-mutation snapshot should be 52, got %d", *snap2.Metadata.Count)
+	}
+}
+
+// TestActorWithCloneConcurrentReads runs concurrent Snapshot() reads while
+// mutations happen, verifying no data race with -race flag.
+func TestActorWithCloneConcurrentReads(t *testing.T) {
+	type ptrMeta struct {
+		Value *int
+	}
+
+	cloneFn := func(m ptrMeta) ptrMeta {
+		v := *m.Value
+		return ptrMeta{Value: &v}
+	}
+
+	b := NewBuilder[ptrMeta]()
+	b.Node(NodeStart, func(n *NodeBuilder[ptrMeta]) {
+		n.Self("inc", ActionHandlerFunc[ptrMeta](func(ctx Context[ptrMeta]) error {
+			*ctx.Metadata.Value++
+			return nil
+		}))
+		n.Transition(NodeEnd)
+	})
+	g, _ := b.Build()
+
+	val := 0
+	raw := New("test", g, WithMetadata(ptrMeta{Value: &val}))
+	a := NewActor(raw, WithClone(cloneFn))
+	defer a.Close()
+
+	ctx := context.Background()
+	done := make(chan struct{})
+
+	// Reader goroutine: continuously read snapshots
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			snap := a.Snapshot()
+			_ = *snap.Metadata.Value // dereference — would race without clone
+		}
+	}()
+
+	// Writer: run self-actions that mutate *Value
+	for i := 0; i < 100; i++ {
+		_ = a.RunSelf(ctx, "inc", nil)
+	}
+
+	<-done
+}
+
+// TestManagerWithActorCloneRecover verifies that WithClone survives Manager.Recover().
+func TestManagerWithActorCloneRecover(t *testing.T) {
+	type ptrMeta struct {
+		Count *int
+	}
+
+	cloneFn := func(m ptrMeta) ptrMeta {
+		c := *m.Count
+		return ptrMeta{Count: &c}
+	}
+
+	b := NewBuilder[ptrMeta]()
+	b.Node(NodeStart, func(n *NodeBuilder[ptrMeta]) {
+		n.Self("inc", ActionHandlerFunc[ptrMeta](func(ctx Context[ptrMeta]) error {
+			*ctx.Metadata.Count += 5
+			return nil
+		}))
+		n.Transition("step1")
+	})
+	b.Node("step1", func(n *NodeBuilder[ptrMeta]) {
+		n.Self("inc", ActionHandlerFunc[ptrMeta](func(ctx Context[ptrMeta]) error {
+			*ctx.Metadata.Count += 5
+			return nil
+		}))
+		n.Transition(NodeEnd)
+	})
+	g, _ := b.Build()
+
+	store := newMemoryStore[ptrMeta]()
+	mgr := NewManager(g,
+		WithStore[ptrMeta](store),
+		WithActor(WithClone(cloneFn)),
+	)
+
+	ctx := context.Background()
+	count := 10
+	m, err := mgr.Create(ctx, "k1", WithMetadata(ptrMeta{Count: &count}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.TransitTo(ctx, "step1", nil); err != nil {
+		t.Fatal(err)
+	}
+	m.Close()
+
+	// New manager recovers from store — clone should be injected via wrap closure
+	mgr2 := NewManager(g,
+		WithStore[ptrMeta](store),
+		WithActor(WithClone(cloneFn)),
+	)
+	if err := mgr2.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, ok := mgr2.Get("k1")
+	if !ok {
+		t.Fatal("recovered machine not found")
+	}
+	defer recovered.Close()
+
+	snap1 := recovered.Snapshot()
+	if *snap1.Metadata.Count != 10 {
+		t.Fatalf("recovered snapshot should be 10, got %d", *snap1.Metadata.Count)
+	}
+
+	// Mutate via actor
+	if err := recovered.RunSelf(ctx, "inc", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// snap1 should be isolated from the mutation
+	if *snap1.Metadata.Count != 10 {
+		t.Fatalf("Recover+WithClone should isolate snap1, got %d want 10", *snap1.Metadata.Count)
+	}
+
+	snap2 := recovered.Snapshot()
+	if *snap2.Metadata.Count != 15 {
+		t.Fatalf("post-mutation recovered snapshot should be 15, got %d", *snap2.Metadata.Count)
+	}
+}
+
+// TestActorSnapshotMetadataValueCopy confirms that pure value-type T
+// produces independent copies in Actor.Snapshot() — no aliasing.
+func TestActorSnapshotMetadataValueCopy(t *testing.T) {
+	ctx := context.Background()
+	_ = ctx
+
+	b := NewBuilder[testMeta]()
+	b.Node(NodeStart, func(n *NodeBuilder[testMeta]) {
+		n.Transition(NodeEnd)
+	})
+	g, _ := b.Build()
+
+	raw := New("test", g, WithMetadata(testMeta{OrderID: "original"}))
+	a := NewActor(raw)
+	defer a.Close()
+
+	snap := a.Snapshot()
+	snap.Metadata.OrderID = "mutated"
+
+	snap2 := a.Snapshot()
+	if snap2.Metadata.OrderID != "original" {
+		t.Fatalf("value-type T should produce independent copy, got %s", snap2.Metadata.OrderID)
+	}
+}

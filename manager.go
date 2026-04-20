@@ -17,10 +17,12 @@ func WithStore[T any](s Store[T]) ManagerOption[T] {
 
 // WithActor enables Actor mode. All machines created by the Manager are
 // automatically wrapped in an Actor for concurrency-safe access.
-func WithActor[T any]() ManagerOption[T] {
+// ActorOption values (e.g. WithClone) are forwarded to every actor instance,
+// including those restored by Recover().
+func WithActor[T any](opts ...ActorOption[T]) ManagerOption[T] {
 	return func(mgr *Manager[T]) {
 		mgr.wrap = func(m *machine[T]) Machine[T] {
-			return newActor(m)
+			return newActor(m, opts...)
 		}
 	}
 }

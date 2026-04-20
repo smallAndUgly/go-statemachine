@@ -268,6 +268,12 @@ mgr := sm.NewManager(graph, sm.WithActor[OrderMeta]())
 m, err := mgr.Create(ctx, "order-001")
 defer m.Close() // 停止事件循环 goroutine
 
+// Actor 模式 + 深拷贝（当 T 包含指针类型时）
+mgr := sm.NewManager(graph, sm.WithActor(sm.WithClone(func(m OrderMeta) OrderMeta {
+    // 深拷贝指针字段
+    return m
+})))
+
 // 独立 Actor（封装裸模式机器）
 raw := sm.New("order-001", graph)
 a := sm.NewActor(raw)
@@ -406,6 +412,34 @@ a.TransitTo(ctx, "paid", nil) // 如分多个 goroutine 安全可用
 ```
 
 读操作（`CurrentNode`、`State`、`IsCompleted`、`Snapshot`）在 Actor 模式下始终通过 `atomic.Value` 无锁读取。
+
+### Metadata 深拷贝（WithClone）
+
+当 `T` 包含指针类型（如 `*big.Int`、`decimal.Decimal`）时，`Snapshot().Metadata` 默认与 Actor 内部状态共享可变内存。如果外部 goroutine 在 Actor 处理写操作时读取快照，将导致数据竞争。
+
+`WithClone` 通过在每次快照时深拷贝 metadata 解决此问题：
+
+```go
+type OrderMeta struct {
+    Amount *big.Int
+}
+
+cloneFn := func(m OrderMeta) OrderMeta {
+    return OrderMeta{Amount: new(big.Int).Set(m.Amount)}
+}
+
+// 独立 Actor
+raw := sm.New("order-001", graph, sm.WithMetadata(meta))
+a := sm.NewActor(raw, sm.WithClone(cloneFn))
+
+// 通过 Manager — clone 在 Recover() 后自动注入
+mgr := sm.NewManager(graph,
+    sm.WithStore(store),
+    sm.WithActor(sm.WithClone(cloneFn)),
+)
+```
+
+`WithClone` 是 `ActorOption[T]` — 仅在 Actor 模式下生效。裸模式不受影响。纯值类型 `T`（无指针）不需要 `WithClone`。
 
 ---
 
@@ -764,6 +798,7 @@ func main() {
 | 构建期 BFS 验证 | 在创建任何机器之前捕获孤立节点和死胡同。 |
 | 预/后提交分离 | 明确契约：预提交可安全重试，后提交可能需要补偿。 |
 | 裸结构体 + Actor 插件 | 裸 `machine[T]` 并发写入时 panic（类似 Go map）。`actor[T]` 通过 goroutine + channel 封装实现并发安全访问。两者均实现 `Machine[T]`。热路径无 mutex。 |
+| Actor 作用域的 `WithClone` | 深拷贝仅在 Actor 边界（存在并发读的地方）生效。裸模式不受影响。clone 存活在 `wrap` 闭包中，`Recover()` 自动注入。 |
 | 公开 `Graph.Node()` 深拷贝 | 外部调用者无法修改共享图。 |
 | Manager 终态自动清理 | 终态机器从 map 移除并从 Store 删除。 |
 
@@ -791,6 +826,7 @@ func main() {
 | `Hook[T]` | `func(Context[T]) error` — 生命周期回调 |
 | `TransitionDef[T]` | 推进行动定义：`Target NodeID`，可选 `Handlers []ActionHandler[T]` |
 | `Snapshot[T]` | 可 JSON 序列化的机器状态，用于持久化 |
+| `ActorOption[T]` | `func(*actor[T])` — 在创建时配置 Actor |
 
 ### Builder
 
@@ -815,7 +851,8 @@ func main() {
 | `m.ForceState(ctx, node)` | 跳转到任意节点，绕过所有图规则 |
 | `m.BuildContext(ctx, event)` | 构建执行上下文 |
 | `m.Close()` | 释放资源；裸模式为 no-op，Actor 模式停止事件循环 goroutine |
-| `NewActor[T](m)` | 将裸 `Machine[T]` 封装为并发安全的 Actor |
+| `NewActor[T](m, opts...)` | 将裸 `Machine[T]` 封装为并发安全的 Actor |
+| `WithClone[T](fn)` | Actor 选项：在快照中深拷贝 metadata（`T` 包含指针时必须） |
 | `WithOnPersist[T](fn)` | 独立选项：设置持久化回调 |
 
 ### Manager
@@ -824,7 +861,7 @@ func main() {
 |------|------|
 | `NewManager[T](graph, opts...)` | 创建 Manager |
 | `WithStore[T](store)` | Manager 选项：启用持久化 |
-| `WithActor[T]()` | Manager 选项：将所有机器封装为 Actor（并发安全） |
+| `WithActor[T](opts...)` | Manager 选项：将所有机器封装为 Actor（并发安全） |
 | `mgr.Create(ctx, key, opts...)` | 创建并注册新机器 |
 | `mgr.Get(key)` | 按 key 获取机器 |
 | `mgr.Range(fn)` | 遍历当前机器快照；`fn` 返回 `false` 可提前停止 |

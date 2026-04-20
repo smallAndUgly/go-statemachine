@@ -5,6 +5,18 @@ import (
 	"sync/atomic"
 )
 
+// ActorOption configures an actor at creation time.
+type ActorOption[T any] func(*actor[T])
+
+// WithClone sets the deep-copy function for metadata snapshots.
+// Required when T contains pointer types and external goroutines read Snapshot().
+// Without this, Snapshot().Metadata shares mutable memory with the actor goroutine.
+func WithClone[T any](fn func(T) T) ActorOption[T] {
+	return func(a *actor[T]) {
+		a.clone = fn
+	}
+}
+
 // op is a serialized operation sent to the actor's event loop.
 type op struct {
 	fn   func()
@@ -17,24 +29,28 @@ type op struct {
 // Unexported; created via NewActor().
 type actor[T any] struct {
 	inner    *machine[T]
-	ops      chan op          // mutation mailbox (unbuffered)
-	quit     chan struct{}    // Close() signal
-	done     chan struct{}    // event loop exit signal
-	ctxKey   *struct{}        // per-instance context.Value key for reentry detection
-	closed   atomic.Int32     // 0=running 1=closed
-	snapshot atomic.Value     // stores Snapshot[T], updated after each op
+	ops      chan op       // mutation mailbox (unbuffered)
+	quit     chan struct{} // Close() signal
+	done     chan struct{} // event loop exit signal
+	ctxKey   *byte         // non-zero-sized → guaranteed unique address per actor instance
+	closed   atomic.Int32  // 0=running 1=closed
+	snapshot atomic.Value  // stores Snapshot[T], updated after each op
+	clone    func(T) T     // deep-copy for metadata; nil = shallow copy
 }
 
 // newActor wraps a bare machine in an actor (internal, for Manager use).
-func newActor[T any](m *machine[T]) *actor[T] {
+func newActor[T any](m *machine[T], opts ...ActorOption[T]) *actor[T] {
 	a := &actor[T]{
 		inner:  m,
 		ops:    make(chan op),
 		quit:   make(chan struct{}),
 		done:   make(chan struct{}),
-		ctxKey: new(struct{}),
+		ctxKey: new(byte),
 	}
-	a.snapshot.Store(m.snapshot())
+	for _, opt := range opts {
+		opt(a)
+	}
+	a.snapshot.Store(a.cloneSnapshot(m.snapshot()))
 	go a.loop()
 	return a
 }
@@ -42,8 +58,16 @@ func newActor[T any](m *machine[T]) *actor[T] {
 // NewActor wraps a bare Machine in a concurrency-safe Actor.
 // Starts the event loop goroutine. Stores initial snapshot for immediate read availability.
 // m must be a bare instance returned by New() or FromSnapshot().
-func NewActor[T any](m Machine[T]) Machine[T] {
-	return newActor(m.(*machine[T]))
+func NewActor[T any](m Machine[T], opts ...ActorOption[T]) Machine[T] {
+	return newActor(m.(*machine[T]), opts...)
+}
+
+// cloneSnapshot returns a snapshot with deep-copied metadata if clone is set.
+func (a *actor[T]) cloneSnapshot(s Snapshot[T]) Snapshot[T] {
+	if a.clone != nil {
+		s.Metadata = a.clone(s.Metadata)
+	}
+	return s
 }
 
 // loop is the actor's event loop. Processes ops sequentially.
@@ -53,7 +77,6 @@ func (a *actor[T]) loop() {
 		select {
 		case o := <-a.ops:
 			o.fn()
-			a.snapshot.Store(a.inner.snapshot())
 			close(o.done)
 			if a.inner.isTerminal() {
 				a.closed.Store(1)
@@ -86,7 +109,11 @@ func (a *actor[T]) send(ctx context.Context, fn func(context.Context) error) err
 
 	select {
 	case a.ops <- op{
-		fn:   func() { errCh <- fn(enrichedCtx) },
+		fn: func() {
+				err := fn(enrichedCtx)
+				a.snapshot.Store(a.cloneSnapshot(a.inner.snapshot()))
+				errCh <- err
+			},
 		done: d,
 	}:
 		select {

@@ -268,6 +268,12 @@ mgr := sm.NewManager(graph, sm.WithActor[OrderMeta]())
 m, err := mgr.Create(ctx, "order-001")
 defer m.Close() // stops the event loop goroutine
 
+// Actor mode with deep-copy (when T contains pointers)
+mgr := sm.NewManager(graph, sm.WithActor(sm.WithClone(func(m OrderMeta) OrderMeta {
+    // deep-copy pointer fields
+    return m
+})))
+
 // Standalone Actor (wrap a bare machine)
 raw := sm.New("order-001", graph)
 a := sm.NewActor(raw)
@@ -406,6 +412,34 @@ a.TransitTo(ctx, "paid", nil) // safe from multiple goroutines
 ```
 
 Reads (`CurrentNode`, `State`, `IsCompleted`, `Snapshot`) are always lock-free via `atomic.Value` in Actor mode.
+
+### Metadata Deep-Copy (WithClone)
+
+When `T` contains pointer types (e.g., `*big.Int`, `decimal.Decimal`), `Snapshot().Metadata` shares mutable memory with the Actor's internal state by default. This causes data races if external goroutines read snapshots while the Actor processes mutations.
+
+`WithClone` solves this by deep-copying metadata into each snapshot:
+
+```go
+type OrderMeta struct {
+    Amount *big.Int
+}
+
+cloneFn := func(m OrderMeta) OrderMeta {
+    return OrderMeta{Amount: new(big.Int).Set(m.Amount)}
+}
+
+// Standalone Actor
+raw := sm.New("order-001", graph, sm.WithMetadata(meta))
+a := sm.NewActor(raw, sm.WithClone(cloneFn))
+
+// Via Manager — clone survives Recover()
+mgr := sm.NewManager(graph,
+    sm.WithStore(store),
+    sm.WithActor(sm.WithClone(cloneFn)),
+)
+```
+
+`WithClone` is an `ActorOption[T]` — it only applies in Actor mode. Bare machines are unaffected. Pure value-type `T` (no pointers) does not need `WithClone`.
 
 ---
 
@@ -764,6 +798,7 @@ func main() {
 | Build-time BFS validation | Catches orphan nodes and dead ends before any machine is created. |
 | Pre/post-commit split | Clear contract: pre-commit safe to retry, post-commit may need compensation. |
 | Bare struct + Actor plugin | Bare `machine[T]` panics on concurrent writes (like Go map). `actor[T]` wraps it with goroutine + channel for safe concurrent use. Both implement `Machine[T]`. No mutex in the hot path. |
+| Actor-scoped `WithClone` | Deep-copy only applies at the Actor boundary where concurrent reads happen. Bare machines unaffected. Clone lives in the `wrap` closure, so `Recover()` injects it automatically. |
 | Deep-copy public `Graph.Node()` | External callers cannot mutate the shared graph. |
 | Manager auto-cleanup on terminal | Terminal machines removed from map and deleted from store. |
 
@@ -791,6 +826,7 @@ func main() {
 | `Hook[T]` | `func(Context[T]) error` — lifecycle callback |
 | `TransitionDef[T]` | Transition definition: `Target NodeID`, optional `Handlers []ActionHandler[T]` |
 | `Snapshot[T]` | JSON-serializable machine state for persistence |
+| `ActorOption[T]` | `func(*actor[T])` — configures an Actor at creation time |
 
 ### Builder
 
@@ -815,7 +851,8 @@ func main() {
 | `m.ForceState(ctx, node)` | Jump to any node, bypassing all graph rules |
 | `m.BuildContext(ctx, event)` | Build execution context |
 | `m.Close()` | Release resources; no-op for bare, stops Actor's event-loop goroutine |
-| `NewActor[T](m)` | Wrap a bare `Machine[T]` in a concurrency-safe Actor |
+| `NewActor[T](m, opts...)` | Wrap a bare `Machine[T]` in a concurrency-safe Actor |
+| `WithClone[T](fn)` | Actor option: deep-copy metadata in snapshots (required when `T` contains pointers) |
 | `WithOnPersist[T](fn)` | Standalone option: set persistence callback |
 
 ### Manager
@@ -824,7 +861,7 @@ func main() {
 |--------|-------------|
 | `NewManager[T](graph, opts...)` | Create a manager |
 | `WithStore[T](store)` | Manager option: enable persistence |
-| `WithActor[T]()` | Manager option: wrap all machines in an Actor (concurrency-safe) |
+| `WithActor[T](opts...)` | Manager option: wrap all machines in an Actor (concurrency-safe) |
 | `mgr.Create(ctx, key, opts...)` | Create and register a new machine |
 | `mgr.Get(key)` | Retrieve a machine by key |
 | `mgr.Range(fn)` | Iterate over a snapshot of current machines; callback may stop early by returning `false` |
