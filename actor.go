@@ -8,6 +8,69 @@ import (
 // ActorOption configures an actor at creation time.
 type ActorOption[T any] func(*actor[T])
 
+// ActorOwner is the live per-machine view exposed inside ActorDo.
+// It is only valid for the duration of the callback.
+type ActorOwner[T any] interface {
+	ID() string
+	CurrentNode() NodeID
+	State() MachineState
+	Metadata() T
+	TransitTo(target NodeID, event any, selfActions ...string) error
+	RunSelf(name string, event any) error
+}
+
+type actorOwner[T any] struct {
+	ctx   context.Context
+	inner *machine[T]
+}
+
+func (o actorOwner[T]) ID() string {
+	return o.inner.id
+}
+
+func (o actorOwner[T]) CurrentNode() NodeID {
+	return o.inner.current
+}
+
+func (o actorOwner[T]) State() MachineState {
+	return o.inner.state
+}
+
+func (o actorOwner[T]) Metadata() T {
+	return o.inner.metadata
+}
+
+func (o actorOwner[T]) TransitTo(target NodeID, event any, selfActions ...string) error {
+	return o.inner.doTransitTo(o.ctx, target, event, selfActions...)
+}
+
+func (o actorOwner[T]) RunSelf(name string, event any) error {
+	return o.inner.doRunSelf(o.ctx, name, event)
+}
+
+// ActorDo enters the target machine's actor serial zone and runs fn there.
+// It fails directly with ErrActorRequired when m is not actor-backed.
+func ActorDo[T any](ctx context.Context, m Machine[T], fn func(ActorOwner[T]) error) error {
+	a, ok := m.(*actor[T])
+	if !ok {
+		return ErrActorRequired
+	}
+
+	return a.send(ctx, func(ctx context.Context) error {
+		return fn(actorOwner[T]{ctx: ctx, inner: a.inner})
+	})
+}
+
+// ActorDoByKey looks up a machine in the manager and runs fn inside its actor serial zone.
+// It fails directly with ErrMachineNotFound or ErrActorRequired.
+func ActorDoByKey[T any](ctx context.Context, mgr *Manager[T], key string, fn func(ActorOwner[T]) error) error {
+	m, ok := mgr.Get(key)
+	if !ok {
+		return ErrMachineNotFound
+	}
+	return ActorDo(ctx, m, fn)
+}
+
 // WithClone sets the deep-copy function for metadata snapshots.
 // Required when T contains pointer types and external goroutines read Snapshot().
 // Without this, Snapshot().Metadata shares mutable memory with the actor goroutine.
@@ -110,10 +173,10 @@ func (a *actor[T]) send(ctx context.Context, fn func(context.Context) error) err
 	select {
 	case a.ops <- op{
 		fn: func() {
-				err := fn(enrichedCtx)
-				a.snapshot.Store(a.cloneSnapshot(a.inner.snapshot()))
-				errCh <- err
-			},
+			err := fn(enrichedCtx)
+			a.snapshot.Store(a.cloneSnapshot(a.inner.snapshot()))
+			errCh <- err
+		},
 		done: d,
 	}:
 		select {

@@ -331,6 +331,29 @@ err := m.RunSelf(ctx, "audit", nil)
 err := m.RunSelf(ctx, "poll", &PollResult{Status: "ok"})
 ```
 
+### Actor Plugin Serial Zone
+
+`ActorDo` and `ActorDoByKey` are actor-only helpers for read-decide-act logic inside a machine's serialized execution zone. They do not modify the core `Machine[T]` interface and they do not fall back for bare machines.
+
+```go
+type OrderMeta struct {
+    Retryable bool
+}
+
+err := sm.ActorDoByKey(ctx, mgr, "order-001", func(o sm.ActorOwner[OrderMeta]) error {
+    switch {
+    case o.CurrentNode() == "shipped":
+        return nil // idempotent return
+    case o.Metadata().Retryable:
+        return o.RunSelf("retry", nil)
+    default:
+        return o.TransitTo("shipped", nil, "audit")
+    }
+})
+```
+
+`ActorDo` requires an actor-backed machine and returns `ErrActorRequired` for bare machines. `ActorDoByKey` first resolves the machine from `Manager.Get`, then applies the same actor-only rule.
+
 ### Passing Per-Call Data to Handlers
 
 `ctx.Event` carries transient data for a single call — it is not persisted in snapshots.
@@ -854,6 +877,8 @@ func main() {
 | `NewActor[T](m, opts...)` | Wrap a bare `Machine[T]` in a concurrency-safe Actor |
 | `WithClone[T](fn)` | Actor option: deep-copy metadata in snapshots (required when `T` contains pointers) |
 | `WithOnPersist[T](fn)` | Standalone option: set persistence callback |
+| `ActorDo[T](ctx, m, fn)` | Run a callback inside an actor-backed machine's serial zone; bare machines return `ErrActorRequired` |
+| `ActorDoByKey[T](ctx, mgr, key, fn)` | Resolve a machine by key, then run the same actor-only serial-zone callback |
 
 ### Manager
 

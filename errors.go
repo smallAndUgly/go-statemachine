@@ -6,6 +6,7 @@ var (
 	ErrGraphInvalid         = errors.New("statemachine: graph validation failed")
 	ErrNodeInMultipleGroups = errors.New("statemachine: node belongs to multiple groups")
 	ErrSelfActionConflict   = errors.New("statemachine: self-action name conflict between group and node")
+	ErrActorRequired        = errors.New("statemachine: actor plugin is required")
 	ErrMachineNotRunning    = errors.New("statemachine: machine is not running")
 	ErrNoTransition         = errors.New("statemachine: no transition to target state from current node")
 	ErrSelfActionNotFound   = errors.New("statemachine: self-action not found by name")

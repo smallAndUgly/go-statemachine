@@ -331,6 +331,29 @@ err := m.RunSelf(ctx, "audit", nil)
 err := m.RunSelf(ctx, "poll", &PollResult{Status: "ok"})
 ```
 
+### Actor 插件串行区
+
+`ActorDo` 和 `ActorDoByKey` 是只属于 actor 插件层的 helper，用来在单 machine 的串行区内做 read-decide-act。它们不会修改核心 `Machine[T]` 接口，也不会对裸机做任何降级处理。
+
+```go
+type OrderMeta struct {
+    Retryable bool
+}
+
+err := sm.ActorDoByKey(ctx, mgr, "order-001", func(o sm.ActorOwner[OrderMeta]) error {
+    switch {
+    case o.CurrentNode() == "shipped":
+        return nil // 幂等返回
+    case o.Metadata().Retryable:
+        return o.RunSelf("retry", nil)
+    default:
+        return o.TransitTo("shipped", nil, "audit")
+    }
+})
+```
+
+`ActorDo` 只接受 actor-backed machine；如果传入裸机，直接返回 `ErrActorRequired`。`ActorDoByKey` 会先通过 `Manager.Get` 取 machine，再执行同样的 actor-only 规则。
+
 ### 向 Handler 传递单次调用数据
 
 `ctx.Event` 携带单次调用的瞬态数据 — 不持久化到快照。
@@ -854,6 +877,8 @@ func main() {
 | `NewActor[T](m, opts...)` | 将裸 `Machine[T]` 封装为并发安全的 Actor |
 | `WithClone[T](fn)` | Actor 选项：在快照中深拷贝 metadata（`T` 包含指针时必须） |
 | `WithOnPersist[T](fn)` | 独立选项：设置持久化回调 |
+| `ActorDo[T](ctx, m, fn)` | 在 actor-backed machine 的串行区内执行回调；裸机直接返回 `ErrActorRequired` |
+| `ActorDoByKey[T](ctx, mgr, key, fn)` | 先按 key 取 machine，再执行同样的 actor-only 串行区回调 |
 
 ### Manager
 

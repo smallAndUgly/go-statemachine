@@ -3,6 +3,7 @@ package statemachine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 )
@@ -2050,6 +2051,140 @@ func TestActorSameInstanceReentry(t *testing.T) {
 	}
 	if a.CurrentNode() != "step2" {
 		t.Fatalf("expected step2 after reentry, got %s", a.CurrentNode())
+	}
+}
+
+func TestActorDoRunsInsideSerialZone(t *testing.T) {
+	type ptrMeta struct {
+		Count *int
+	}
+
+	count := 0
+	ctx := context.Background()
+
+	b := NewBuilder[ptrMeta]()
+	b.Node(NodeStart, func(n *NodeBuilder[ptrMeta]) {
+		n.Self("inc", ActionHandlerFunc[ptrMeta](func(ctx Context[ptrMeta]) error {
+			*ctx.Metadata.Count++
+			return nil
+		}))
+		n.Transition("step1")
+	})
+	b.Node("step1", func(n *NodeBuilder[ptrMeta]) {
+		n.Transition(NodeEnd)
+	})
+	g, _ := b.Build()
+
+	raw := New("test", g, WithMetadata(ptrMeta{Count: &count}))
+	a := NewActor(raw)
+	defer a.Close()
+
+	err := ActorDo(ctx, a, func(o ActorOwner[ptrMeta]) error {
+		if o.CurrentNode() != NodeStart {
+			return fmt.Errorf("expected current node %s, got %s", NodeStart, o.CurrentNode())
+		}
+		if *o.Metadata().Count != 0 {
+			return fmt.Errorf("expected initial count 0, got %d", *o.Metadata().Count)
+		}
+		if err := o.RunSelf("inc", nil); err != nil {
+			return err
+		}
+		if *o.Metadata().Count != 1 {
+			return fmt.Errorf("expected live count 1 after self action, got %d", *o.Metadata().Count)
+		}
+		return o.TransitTo("step1", nil)
+	})
+	if err != nil {
+		t.Fatalf("ActorDo failed: %v", err)
+	}
+	if a.CurrentNode() != "step1" {
+		t.Fatalf("expected step1 after ActorDo, got %s", a.CurrentNode())
+	}
+	if count != 1 {
+		t.Fatalf("expected count 1 after ActorDo, got %d", count)
+	}
+}
+
+func TestActorDoRejectsBareMachine(t *testing.T) {
+	ctx := context.Background()
+	b := NewBuilder[testMeta]()
+	b.Node(NodeStart, func(n *NodeBuilder[testMeta]) {
+		n.Transition(NodeEnd)
+	})
+	g, _ := b.Build()
+
+	m := New("test", g)
+	err := ActorDo(ctx, m, func(o ActorOwner[testMeta]) error {
+		return nil
+	})
+	if !errors.Is(err, ErrActorRequired) {
+		t.Fatalf("expected ErrActorRequired, got %v", err)
+	}
+}
+
+func TestActorDoByKeyUsesManagerActor(t *testing.T) {
+	ctx := context.Background()
+	b := NewBuilder[testMeta]()
+	b.Node(NodeStart, func(n *NodeBuilder[testMeta]) {
+		n.Transition("step1")
+	})
+	b.Node("step1", func(n *NodeBuilder[testMeta]) {
+		n.Transition(NodeEnd)
+	})
+	g, _ := b.Build()
+
+	mgr := NewManager(g, WithActor[testMeta]())
+	m, err := mgr.Create(ctx, "order-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	err = ActorDoByKey(ctx, mgr, "order-1", func(o ActorOwner[testMeta]) error {
+		if o.CurrentNode() != NodeStart {
+			return fmt.Errorf("expected current node %s, got %s", NodeStart, o.CurrentNode())
+		}
+		return o.TransitTo("step1", nil)
+	})
+	if err != nil {
+		t.Fatalf("ActorDoByKey transit failed: %v", err)
+	}
+
+	err = ActorDoByKey(ctx, mgr, "order-1", func(o ActorOwner[testMeta]) error {
+		if o.CurrentNode() != "step1" {
+			return fmt.Errorf("expected current node step1, got %s", o.CurrentNode())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ActorDoByKey idempotent path failed: %v", err)
+	}
+
+	if m.CurrentNode() != "step1" {
+		t.Fatalf("expected step1 after ActorDoByKey calls, got %s", m.CurrentNode())
+	}
+}
+
+func TestActorDoByKeyRejectsBareManagerMachine(t *testing.T) {
+	ctx := context.Background()
+	b := NewBuilder[testMeta]()
+	b.Node(NodeStart, func(n *NodeBuilder[testMeta]) {
+		n.Transition(NodeEnd)
+	})
+	g, _ := b.Build()
+
+	mgr := NewManager(g)
+	m, err := mgr.Create(ctx, "order-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	err = ActorDoByKey(ctx, mgr, "order-1", func(o ActorOwner[testMeta]) error {
+		return nil
+	})
+	if !errors.Is(err, ErrActorRequired) {
+		t.Fatalf("expected ErrActorRequired, got %v", err)
 	}
 }
 
