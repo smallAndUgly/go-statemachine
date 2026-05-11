@@ -59,6 +59,58 @@ func (s *memoryStore[T]) ListAll(ctx context.Context) (map[string]Snapshot[T], e
 	return result, nil
 }
 
+type cloningMemoryStore[T any] struct {
+	mu    sync.Mutex
+	data  map[string]Snapshot[T]
+	clone func(T) T
+}
+
+func newCloningMemoryStore[T any](clone func(T) T) *cloningMemoryStore[T] {
+	return &cloningMemoryStore[T]{
+		data:  make(map[string]Snapshot[T]),
+		clone: clone,
+	}
+}
+
+func (s *cloningMemoryStore[T]) cloneSnapshot(snap Snapshot[T]) Snapshot[T] {
+	snap.Metadata = s.clone(snap.Metadata)
+	return snap
+}
+
+func (s *cloningMemoryStore[T]) Save(ctx context.Context, key string, snap Snapshot[T]) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data[key] = s.cloneSnapshot(snap)
+	return nil
+}
+
+func (s *cloningMemoryStore[T]) Load(ctx context.Context, key string) (Snapshot[T], error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snap, ok := s.data[key]
+	if !ok {
+		return Snapshot[T]{}, errors.New("not found")
+	}
+	return s.cloneSnapshot(snap), nil
+}
+
+func (s *cloningMemoryStore[T]) Delete(ctx context.Context, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.data, key)
+	return nil
+}
+
+func (s *cloningMemoryStore[T]) ListAll(ctx context.Context) (map[string]Snapshot[T], error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result := make(map[string]Snapshot[T], len(s.data))
+	for k, v := range s.data {
+		result[k] = s.cloneSnapshot(v)
+	}
+	return result, nil
+}
+
 // --- Helper to build a simple order graph ---
 // __start__ → pending → paid → shipped → __end__
 //                     → cancelled → __end__
@@ -851,6 +903,67 @@ func TestRecover(t *testing.T) {
 	}
 }
 
+func TestRecoverSeesRunSelfPersistedSnapshot(t *testing.T) {
+	type ptrMeta struct {
+		Count *int
+	}
+
+	cloneMeta := func(m ptrMeta) ptrMeta {
+		count := *m.Count
+		return ptrMeta{Count: &count}
+	}
+
+	ctx := context.Background()
+	b := NewBuilder[ptrMeta]()
+	b.Node(NodeStart, func(n *NodeBuilder[ptrMeta]) {
+		n.Self("inc", ActionHandlerFunc[ptrMeta](func(ctx Context[ptrMeta]) error {
+			*ctx.Metadata.Count += 1
+			return nil
+		}))
+		n.Transition("step1")
+	})
+	b.Node("step1", func(n *NodeBuilder[ptrMeta]) {
+		n.Transition(NodeEnd)
+	})
+	g, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store := newCloningMemoryStore(cloneMeta)
+	count := 0
+	mgr := NewManager(g, WithStore[ptrMeta](store))
+	m, err := mgr.Create(ctx, "order-1", WithMetadata(ptrMeta{Count: &count}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.RunSelf(ctx, "inc", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	saved, err := store.Load(ctx, "order-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *saved.Metadata.Count != 1 {
+		t.Fatalf("expected stored count 1 after RunSelf, got %d", *saved.Metadata.Count)
+	}
+
+	mgr2 := NewManager(g, WithStore[ptrMeta](store))
+	if err := mgr2.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, ok := mgr2.Get("order-1")
+	if !ok {
+		t.Fatal("expected recovered machine")
+	}
+	if *recovered.Snapshot().Metadata.Count != 1 {
+		t.Fatalf("expected recovered count 1, got %d", *recovered.Snapshot().Metadata.Count)
+	}
+}
+
 func TestRecoverSkipsInvalidNode(t *testing.T) {
 	ctx := context.Background()
 	g := buildOrderGraph(t)
@@ -1118,6 +1231,35 @@ func TestStoreFailureWrapped(t *testing.T) {
 	err := m.TransitTo(ctx, NodeEnd, nil)
 	if !errors.Is(err, ErrStoreFailure) {
 		t.Fatalf("expected ErrStoreFailure, got %v", err)
+	}
+}
+
+func TestRunSelfTriggersPersistCallback(t *testing.T) {
+	ctx := context.Background()
+	called := 0
+
+	b := NewBuilder[testMeta]()
+	b.Node(NodeStart, func(n *NodeBuilder[testMeta]) {
+		n.Self("audit", ActionHandlerFunc[testMeta](func(ctx Context[testMeta]) error {
+			return nil
+		}))
+		n.Transition(NodeEnd, nop())
+	})
+	g, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m := New("test", g, WithOnPersist[testMeta](func(ctx context.Context, s Snapshot[testMeta]) error {
+		called++
+		return nil
+	}))
+
+	if err := m.RunSelf(ctx, "audit", nil); err != nil {
+		t.Fatal(err)
+	}
+	if called != 1 {
+		t.Fatalf("expected RunSelf to trigger persist once, got %d", called)
 	}
 }
 
@@ -2102,6 +2244,86 @@ func TestActorDoRunsInsideSerialZone(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("expected count 1 after ActorDo, got %d", count)
+	}
+}
+
+func TestActorDoPersistFlushesDirectMetadataMutation(t *testing.T) {
+	type ptrMeta struct {
+		Count *int
+	}
+
+	cloneMeta := func(m ptrMeta) ptrMeta {
+		count := *m.Count
+		return ptrMeta{Count: &count}
+	}
+
+	ctx := context.Background()
+	b := NewBuilder[ptrMeta]()
+	b.Node(NodeStart, func(n *NodeBuilder[ptrMeta]) {
+		n.Transition(NodeEnd)
+	})
+	g, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store := newCloningMemoryStore(cloneMeta)
+	count := 1
+	raw := New("test",
+		g,
+		WithMetadata(ptrMeta{Count: &count}),
+		WithOnPersist(func(ctx context.Context, s Snapshot[ptrMeta]) error {
+			return store.Save(ctx, s.MachineID, s)
+		}),
+	)
+	a := NewActor(raw)
+	defer a.Close()
+
+	err = ActorDo(ctx, a, func(o ActorOwner[ptrMeta]) error {
+		*o.Metadata().Count = 7
+		return o.Persist()
+	})
+	if err != nil {
+		t.Fatalf("ActorDo Persist failed: %v", err)
+	}
+
+	saved, err := store.Load(ctx, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *saved.Metadata.Count != 7 {
+		t.Fatalf("expected persisted count 7, got %d", *saved.Metadata.Count)
+	}
+	if count != 7 {
+		t.Fatalf("expected live count 7, got %d", count)
+	}
+}
+
+func TestActorDoPersistRequiresConfiguredPersistence(t *testing.T) {
+	type ptrMeta struct {
+		Count *int
+	}
+
+	ctx := context.Background()
+	b := NewBuilder[ptrMeta]()
+	b.Node(NodeStart, func(n *NodeBuilder[ptrMeta]) {
+		n.Transition(NodeEnd)
+	})
+	g, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	count := 1
+	a := NewActor(New("test", g, WithMetadata(ptrMeta{Count: &count})))
+	defer a.Close()
+
+	err = ActorDo(ctx, a, func(o ActorOwner[ptrMeta]) error {
+		*o.Metadata().Count = 3
+		return o.Persist()
+	})
+	if !errors.Is(err, ErrPersistenceDisabled) {
+		t.Fatalf("expected ErrPersistenceDisabled, got %v", err)
 	}
 }
 

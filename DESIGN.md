@@ -91,7 +91,7 @@
 
 支持将状态机实例的运行状态持久化到外部存储，崩溃后通过管理器恢复。
 
-- **自动快照**：每次状态变更（TransitTo 成功）后自动保存快照到 Store
+- **自动快照**：每次成功的写操作（`TransitTo`、`RunSelf`、`Cancel`、`ForceState`）后自动保存快照到 Store
 - **崩溃恢复**：启动时调用 `Manager.Recover()` 从 Store 加载所有未完成实例，恢复到最后已知状态继续运行
 - **完成清理**：实例到达终止节点或被取消后，自动从 Manager 的 map 中移除并从 Store 删除快照
 - **存储接口**：由外部实现 `Store` 接口，适配不同存储后端（Redis、MySQL、文件等）

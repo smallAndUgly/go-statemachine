@@ -13,6 +13,7 @@ var (
 	ErrCancelPending        = errors.New("statemachine: cancel is pending, waiting for completion")
 	ErrOnEnterFailed        = errors.New("statemachine: OnEnter hook failed after commit")
 	ErrOnMachineExitFailed  = errors.New("statemachine: OnMachineExit hook failed after commit")
+	ErrPersistenceDisabled  = errors.New("statemachine: persistence is not enabled")
 	ErrStoreFailure         = errors.New("statemachine: store operation failed")
 	ErrNodeNotFound         = errors.New("statemachine: node not found in graph")
 	ErrMachineExists        = errors.New("statemachine: machine with this id already exists")

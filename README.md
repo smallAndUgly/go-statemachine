@@ -318,7 +318,7 @@ Post-commit (unlocked, no rollback):
   a. Run target node’s OnEnter hooks
   b. If target is NodeEnd → mark Completed, run OnMachineExit
 
-onPersist (after final exitWrite)
+onPersist (before TransitTo returns)
 ```
 
 ### Running Self-Actions
@@ -330,6 +330,8 @@ err := m.RunSelf(ctx, "audit", nil)
 // With per-call event data
 err := m.RunSelf(ctx, "poll", &PollResult{Status: "ok"})
 ```
+
+A successful `RunSelf` persists the current snapshot before returning.
 
 ### Actor Plugin Serial Zone
 
@@ -352,6 +354,22 @@ err := sm.ActorDoByKey(ctx, mgr, "order-001", func(o sm.ActorOwner[OrderMeta]) e
 })
 ```
 
+`ActorDo` and `ActorDoByKey` do not auto-persist when the top-level callback returns `nil`.
+Built-in write methods (`TransitTo`, `RunSelf`, `Cancel`, `ForceState`) already persist on success.
+Call `o.Persist()` only when the callback directly mutates live state without going through those methods.
+
+```go
+type OrderMeta struct {
+    RetryCount *int
+}
+
+err := sm.ActorDo(ctx, actor, func(o sm.ActorOwner[OrderMeta]) error {
+    *o.Metadata().RetryCount += 1
+    return o.Persist()
+})
+```
+
+`o.Persist()` flushes the current snapshot immediately and returns `ErrPersistenceDisabled` if no persistence callback or store is configured.
 `ActorDo` requires an actor-backed machine and returns `ErrActorRequired` for bare machines. `ActorDoByKey` first resolves the machine from `Manager.Get`, then applies the same actor-only rule.
 
 ### Passing Per-Call Data to Handlers
@@ -619,11 +637,14 @@ mgr := sm.NewManager(graph, sm.WithStore(store))
 
 m, _ := mgr.Create(ctx, "order-001")
 m.TransitTo(ctx, "pending", nil)  // snapshot saved
+m.RunSelf(ctx, "audit", nil)      // snapshot saved
 
 // After restart
 mgr2 := sm.NewManager(graph, sm.WithStore(store))
 err := mgr2.Recover(ctx)
 ```
+
+Built-in write methods persist automatically. Direct live-state mutations inside `ActorDo` or `ActorDoByKey` do not; call `o.Persist()` explicitly when you need to flush the current snapshot.
 
 ### Snapshot Format
 
@@ -666,6 +687,7 @@ All errors are **sentinel errors** checkable with `errors.Is`:
 |-------|-------------|
 | `ErrOnEnterFailed` | OnEnter hook failed after state was committed |
 | `ErrOnMachineExitFailed` | OnMachineExit hook failed after machine marked terminal |
+| `ErrPersistenceDisabled` | `ActorOwner.Persist()` was called without configured persistence |
 | `ErrStoreFailure` | Persistence callback failed after state committed |
 
 ### Build-time Errors (additional)
@@ -869,7 +891,7 @@ func main() {
 | `New[T](id, graph, opts...)` | Create a machine at `NodeStart` |
 | `FromSnapshot[T](graph, snap)` | Restore a machine from snapshot |
 | `m.TransitTo(ctx, target, event, selfActions...)` | Drive transition |
-| `m.RunSelf(ctx, name, event)` | Execute a named self-action |
+| `m.RunSelf(ctx, name, event)` | Execute a named self-action and persist on success |
 | `m.Cancel(ctx, force)` | Cancel the machine |
 | `m.ForceState(ctx, node)` | Jump to any node, bypassing all graph rules |
 | `m.BuildContext(ctx, event)` | Build execution context |
@@ -877,8 +899,9 @@ func main() {
 | `NewActor[T](m, opts...)` | Wrap a bare `Machine[T]` in a concurrency-safe Actor |
 | `WithClone[T](fn)` | Actor option: deep-copy metadata in snapshots (required when `T` contains pointers) |
 | `WithOnPersist[T](fn)` | Standalone option: set persistence callback |
-| `ActorDo[T](ctx, m, fn)` | Run a callback inside an actor-backed machine's serial zone; bare machines return `ErrActorRequired` |
+| `ActorDo[T](ctx, m, fn)` | Run a callback inside an actor-backed machine's serial zone; use `o.Persist()` for explicit snapshot flushes |
 | `ActorDoByKey[T](ctx, mgr, key, fn)` | Resolve a machine by key, then run the same actor-only serial-zone callback |
+| `ActorOwner[T].Persist()` | Explicitly flush the current actor snapshot; returns `ErrPersistenceDisabled` when persistence is not enabled |
 
 ### Manager
 

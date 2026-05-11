@@ -318,7 +318,7 @@ exitWrite()
   a. 运行目标节点的 OnEnter 钉子
   b. 若目标为 NodeEnd → 标记 Completed，运行 OnMachineExit
 
-onPersist（最终 exitWrite 后调用）
+onPersist（在 TransitTo 返回前调用）
 ```
 
 ### 执行自操作
@@ -330,6 +330,8 @@ err := m.RunSelf(ctx, "audit", nil)
 // 携带事件数据
 err := m.RunSelf(ctx, "poll", &PollResult{Status: "ok"})
 ```
+
+`RunSelf` 成功返回前会持久化当前快照。
 
 ### Actor 插件串行区
 
@@ -352,6 +354,22 @@ err := sm.ActorDoByKey(ctx, mgr, "order-001", func(o sm.ActorOwner[OrderMeta]) e
 })
 ```
 
+`ActorDo` 和 `ActorDoByKey` 顶层回调成功返回时不会自动持久化。
+内置写方法（`TransitTo`、`RunSelf`、`Cancel`、`ForceState`）成功后已经会自动持久化。
+只有在回调里直接修改 live state、而没有经过这些方法时，才需要显式调用 `o.Persist()`。
+
+```go
+type OrderMeta struct {
+    RetryCount *int
+}
+
+err := sm.ActorDo(ctx, actor, func(o sm.ActorOwner[OrderMeta]) error {
+    *o.Metadata().RetryCount += 1
+    return o.Persist()
+})
+```
+
+`o.Persist()` 会立刻刷新当前快照；如果没有配置持久化回调或 Store，直接返回 `ErrPersistenceDisabled`。
 `ActorDo` 只接受 actor-backed machine；如果传入裸机，直接返回 `ErrActorRequired`。`ActorDoByKey` 会先通过 `Manager.Get` 取 machine，再执行同样的 actor-only 规则。
 
 ### 向 Handler 传递单次调用数据
@@ -619,11 +637,14 @@ mgr := sm.NewManager(graph, sm.WithStore(store))
 
 m, _ := mgr.Create(ctx, "order-001")
 m.TransitTo(ctx, "pending", nil)  // 快照已保存
+m.RunSelf(ctx, "audit", nil)      // 快照已保存
 
 // 重启后
 mgr2 := sm.NewManager(graph, sm.WithStore(store))
 err := mgr2.Recover(ctx)
 ```
+
+内置写方法会自动持久化。`ActorDo` 或 `ActorDoByKey` 里如果直接修改了 live state，则需要显式调用 `o.Persist()` 来刷新当前快照。
 
 ### 快照格式
 
@@ -666,6 +687,7 @@ type Snapshot[T any] struct {
 |------|------|
 | `ErrOnEnterFailed` | 状态已提交后 OnEnter 钩子失败 |
 | `ErrOnMachineExitFailed` | 机器标记为终态后 OnMachineExit 钩子失败 |
+| `ErrPersistenceDisabled` | 未启用持久化时调用了 `ActorOwner.Persist()` |
 | `ErrStoreFailure` | 状态已提交后持久化回调失败 |
 
 ### 构建期错误（补充）
@@ -869,7 +891,7 @@ func main() {
 | `New[T](id, graph, opts...)` | 从 `NodeStart` 创建机器 |
 | `FromSnapshot[T](graph, snap)` | 从快照恢复机器 |
 | `m.TransitTo(ctx, target, event, selfActions...)` | 驱动转换 |
-| `m.RunSelf(ctx, name, event)` | 执行命名自操作 |
+| `m.RunSelf(ctx, name, event)` | 执行命名自操作，并在成功后持久化 |
 | `m.Cancel(ctx, force)` | 取消机器 |
 | `m.ForceState(ctx, node)` | 跳转到任意节点，绕过所有图规则 |
 | `m.BuildContext(ctx, event)` | 构建执行上下文 |
@@ -877,8 +899,9 @@ func main() {
 | `NewActor[T](m, opts...)` | 将裸 `Machine[T]` 封装为并发安全的 Actor |
 | `WithClone[T](fn)` | Actor 选项：在快照中深拷贝 metadata（`T` 包含指针时必须） |
 | `WithOnPersist[T](fn)` | 独立选项：设置持久化回调 |
-| `ActorDo[T](ctx, m, fn)` | 在 actor-backed machine 的串行区内执行回调；裸机直接返回 `ErrActorRequired` |
+| `ActorDo[T](ctx, m, fn)` | 在 actor-backed machine 的串行区内执行回调；需要手动刷快照时调用 `o.Persist()` |
 | `ActorDoByKey[T](ctx, mgr, key, fn)` | 先按 key 取 machine，再执行同样的 actor-only 串行区回调 |
+| `ActorOwner[T].Persist()` | 显式刷新当前 actor 快照；未启用持久化时返回 `ErrPersistenceDisabled` |
 
 ### Manager
 

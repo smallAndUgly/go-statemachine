@@ -285,7 +285,16 @@ func (m *machine[T]) doRunSelf(ctx context.Context, name string, event any) erro
 		return fmt.Errorf("%w: %s", ErrSelfActionNotFound, name)
 	}
 	smCtx := m.buildContext(ctx, event)
-	return handler.Execute(smCtx)
+	if err := handler.Execute(smCtx); err != nil {
+		return err
+	}
+	if m.onPersist != nil {
+		snap := m.snapshot()
+		if err := m.onPersist(ctx, snap); err != nil {
+			return fmt.Errorf("%w: %w", ErrStoreFailure, err)
+		}
+	}
+	return nil
 }
 
 // Cancel cancels the machine instance.

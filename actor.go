@@ -2,6 +2,7 @@ package statemachine
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 )
 
@@ -17,6 +18,7 @@ type ActorOwner[T any] interface {
 	Metadata() T
 	TransitTo(target NodeID, event any, selfActions ...string) error
 	RunSelf(name string, event any) error
+	Persist() error
 }
 
 type actorOwner[T any] struct {
@@ -46,6 +48,17 @@ func (o actorOwner[T]) TransitTo(target NodeID, event any, selfActions ...string
 
 func (o actorOwner[T]) RunSelf(name string, event any) error {
 	return o.inner.doRunSelf(o.ctx, name, event)
+}
+
+func (o actorOwner[T]) Persist() error {
+	if o.inner.onPersist == nil {
+		return ErrPersistenceDisabled
+	}
+	snap := o.inner.snapshot()
+	if err := o.inner.onPersist(o.ctx, snap); err != nil {
+		return fmt.Errorf("%w: %w", ErrStoreFailure, err)
+	}
+	return nil
 }
 
 // ActorDo enters the target machine's actor serial zone and runs fn there.
